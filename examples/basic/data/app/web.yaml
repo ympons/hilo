@@ -1,0 +1,3 @@
+port: 8080
+template::env:
+  APP: web

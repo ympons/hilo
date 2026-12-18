@@ -1,0 +1,8 @@
+apiVersion: hilo/v1
+name: greet
+version: 1.0.0
+kind: command
+protocol: 1
+description: Print arguments and environment
+exec: bin/testcmd
+env: [ALLOWED_VAR, TESTCMD_EXIT]

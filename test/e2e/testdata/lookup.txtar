@@ -1,0 +1,64 @@
+fixture acme
+cd acme
+
+# first strategy, most specific level wins
+exec hilo lookup -a web -t stg-blue replicas log_level
+stdout -count=1 '^replicas: 2$'
+stdout -count=1 '^log_level: debug$'
+
+# several keys print one YAML document
+exec hilo lookup -a web -t stg-blue replicas template::env
+cmp stdout ../want/two.yaml
+
+# one key prints the bare value
+exec hilo lookup -a web -t stg-blue replicas
+stdout '^2$'
+
+# deep strategy from lookup.rules, with interpolation and decryption
+exec hilo lookup -a web -t stg-blue template::env -o json
+cmp stdout ../want/env.json
+
+# facts and overrides are not data keys
+exits 1 hilo lookup -a web -t stg-blue nonexistent
+stderr 'not found'
+
+# --strategy overrides the rules
+exec hilo lookup -a web -t stg-blue template::env --strategy first -o json
+stdout '"GREETING": "blue"'
+! stdout 'LOG_LEVEL'
+
+# --trace lists each level on stderr, with secrets redacted
+exec hilo lookup -a web -t stg-blue db::password --trace
+stdout '^blue-password$'
+stderr 'env/staging/stg-blue-1/web'
+! stderr 'blue-password'
+
+# subst replaces placeholders in a file or stdin
+stdin ../tpl.txt
+exec hilo subst -a web -t stg-blue
+cmp stdout ../want/tpl.txt
+
+-- tpl.txt --
+replicas=%{replicas} ns=%{namespace} region=%{region} app=%{app}
+-- want/tpl.txt --
+replicas=2 ns=stg-blue-1 region=stg-blue-1 app=web
+-- want/env.json --
+{
+  "template::env": {
+    "LOG_LEVEL": "debug",
+    "REGION": "stg-blue-1",
+    "NAMESPACE": "stg-blue-1",
+    "APP": "web",
+    "GREETING": "blue",
+    "TOKEN": "blue-token"
+  }
+}
+-- want/two.yaml --
+replicas: 2
+template::env:
+  LOG_LEVEL: debug
+  REGION: stg-blue-1
+  NAMESPACE: stg-blue-1
+  APP: web
+  GREETING: blue
+  TOKEN: blue-token

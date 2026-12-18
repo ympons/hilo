@@ -1,0 +1,12 @@
+targets:
+  - name: stg-us
+    environment: staging
+    namespace: us-east-1-stg
+  - name: stg-eu
+    environment: staging
+    namespace: eu-west-1-stg
+  - name: prod-us
+    environment: production
+    namespace: us-east-1-prod
+    cluster_name: example-prod
+    role_arn: arn:aws:iam::000000000000:role/example-deploy

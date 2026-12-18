@@ -1,0 +1,8 @@
+apiVersion: hilo/v1
+name: test-hook
+version: 1.0.0
+kind: hook
+protocol: 1
+events: [post-render, pre-deploy, post-deploy]
+exec: bin/testhook
+env: [HOOK_LOG, HOOK_FAIL]

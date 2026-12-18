@@ -1,0 +1,245 @@
+# Day-2 operations against releases deployed by hilo with server-side
+# apply: restart, scale, maintenance, delete and restore, apply-configmap,
+# and how a later deploy treats each change.
+
+exec kubectl delete namespace ops-1 ops-csa-1 --ignore-not-found --wait --timeout 120s
+fixture acme
+cd acme
+env HOOK_LOG=$WORK/hooks.log
+cp ../targets.yaml targets.yaml
+mkdir data/env/staging/ops-1
+cp ../greeting.yaml data/env/staging/ops-1/web.yaml
+
+exec hilo deploy -a web,worker -t ops -x image=$IMAGE
+stderr 'web → ops/ops-1\s+deployed'
+stderr 'worker → ops/ops-1\s+deployed'
+
+# restart stamps the pod template; a dry run stamps nothing
+exec hilo ops restart -t ops web --dry-run
+stdout '^Deployment/web\s+restart \(dry run\)$'
+stderr '^restarted dryRun=true deployment=web$'
+exec kubectl -n ops-1 get deployment web -o 'jsonpath={.spec.template.metadata.annotations}'
+! stdout restartedAt
+exec hilo ops restart -t ops -l app=web
+stdout '^Deployment/web\s+restart'
+! stdout worker
+exec kubectl -n ops-1 get deployment web -o 'jsonpath={.spec.template.metadata.annotations.kubectl\.kubernetes\.io/restartedAt}'
+stdout '^20\d\d-\d\d-\d\dT\d\d:\d\d:\d\dZ$'
+exec kubectl -n ops-1 rollout status deployment web --timeout 90s
+exec hilo ops restart -t ops --group workers -o json
+stdout '"name": "worker"'
+! stdout '"name": "web"'
+
+# scale saves maxReplicas and refuses to scale twice
+exec hilo ops scale workers -t ops --max-replicas 2
+stdout '^HorizontalPodAutoscaler/worker\s+scale\s+maxReplicas 5 → 2$'
+exec kubectl -n ops-1 get hpa worker -o 'jsonpath={.spec.maxReplicas} {.metadata.annotations.hilo/previous-max-replicas}'
+stdout '^2 5$'
+! exec hilo ops scale workers -t ops --to-min
+stderr 'already scaled \(maxReplicas was 5\); restore it first'
+
+# while scaled, a server-side apply upgrade is refused before it starts
+! exec hilo deploy -a worker -t ops -x image=$IMAGE
+stderr 'release worker has day-2 changes a server-side apply upgrade would conflict with: HorizontalPodAutoscaler/worker is scaled \(maxReplicas was 5; undo with hilo ops scale GROUP --restore\); undo them before deploying \(with release.apply: client, deploys overwrite them instead\)'
+exec kubectl -n ops-1 get hpa worker -o 'jsonpath={.spec.maxReplicas}'
+stdout '^2$'
+[exec:helm3] exec helm3 -n ops-1 status worker -o json
+[exec:helm3] stdout '"status":"deployed"'
+
+exec hilo ops scale workers -t ops --restore
+stdout '^HorizontalPodAutoscaler/worker\s+restore\s+maxReplicas → 5$'
+exec kubectl -n ops-1 get hpa worker -o 'jsonpath={.spec.maxReplicas} {.metadata.annotations}'
+stdout '^5 '
+! stdout previous-max-replicas
+exec hilo ops scale workers -t ops --to-min
+stdout 'maxReplicas 5 → 1$'
+exec hilo ops scale workers -t ops --restore
+stdout 'maxReplicas → 5$'
+
+# maintenance swaps the Service selector and back
+exec hilo ops maintenance on web -t ops
+stdout '^Service/web\s+maintenance-on\s+selector → map\[app:maintenance\]$'
+exec kubectl -n ops-1 get service web -o 'jsonpath={.spec.selector}'
+stdout '^\{"app":"maintenance"\}$'
+! exec hilo ops maintenance on web -t ops
+stderr 'already in maintenance'
+
+# during maintenance, too
+! exec hilo deploy -a web -t ops -x image=$IMAGE
+stderr 'Service/web is in maintenance \(undo with hilo ops maintenance off web\)'
+exec kubectl -n ops-1 get service web -o 'jsonpath={.spec.selector}'
+stdout '^\{"app":"maintenance"\}$'
+
+exec hilo ops maintenance off web -t ops
+stdout '^Service/web\s+maintenance-off\s+selector → map\[app:web\]$'
+exec kubectl -n ops-1 get service web -o 'jsonpath={.spec.selector} {.metadata.annotations}'
+stdout '^\{"app":"web"\} '
+! stdout previous-selector
+
+# delete removes a group's workloads; restore re-creates them from the
+# deployed release, owned by it
+exec hilo ops delete workers -t ops --dry-run
+stdout '^Deployment/worker\s+delete \(dry run\)$'
+exec kubectl -n ops-1 get deployment worker
+exec hilo ops delete workers -t ops
+stdout '^Deployment/worker\s+delete$'
+! stdout HorizontalPodAutoscaler
+! exec kubectl -n ops-1 get deployment worker
+exec hilo ops restore workers -t ops --dry-run
+stdout '^Deployment/worker\s+restore \(dry run\)\s+from release worker revision \d+$'
+! exec kubectl -n ops-1 get deployment worker
+exec hilo ops restore workers -t ops
+stdout '^Deployment/worker\s+restore\s+from release worker revision \d+$'
+exec kubectl -n ops-1 rollout status deployment worker --timeout 90s
+exec kubectl -n ops-1 get deployment worker -o 'jsonpath={.metadata.labels.app\.kubernetes\.io/managed-by} {.metadata.annotations.meta\.helm\.sh/release-name}'
+stdout '^Helm worker$'
+exec hilo ops restore workers -t ops
+! stdout .
+stderr 'nothing to restore'
+
+# a deploy that changes a restored workload
+exec hilo deploy -a worker -t ops -x image=$IMAGE -x replicas=3
+stderr 'worker → ops/ops-1\s+deployed'
+exec kubectl -n ops-1 get deployment worker -o 'jsonpath={.spec.replicas}'
+stdout '^3$'
+
+# apply-configmap pushes only ConfigMaps, then restarts the app
+cp ../greeting2.yaml data/env/staging/ops-1/web.yaml
+exec hilo ops apply-configmap -a web -t ops --restart
+stdout '^ConfigMap/web-env\s+apply\s+\d+ keys$'
+stdout '^ConfigMap/hook-marker-web-staging\s+apply'
+stdout '^Deployment/web\s+restart$'
+exec kubectl -n ops-1 get configmap web-env -o 'jsonpath={.data.GREETING}'
+stdout '^updated$'
+
+# a protected target needs --yes for changes, not for dry runs
+! exec hilo ops restart -t prod-ops web
+stderr 'target prod-ops is protected; pass --yes to change it'
+exec hilo ops restart -t prod-ops web --dry-run
+exec hilo ops restart -t prod-ops web --yes
+
+# with client-side apply, deploys overwrite day-2 changes, as Helm 3 did;
+# the saved values still undo cleanly
+cd $WORK
+fixture acme csa
+cd csa
+cp ../hilo-csa.yaml hilo.yaml
+cp ../targets.yaml targets.yaml
+exec hilo deploy -a web,worker -t ops-csa -x image=$IMAGE
+stderr 'worker → ops-csa/ops-csa-1\s+deployed'
+exec hilo ops scale workers -t ops-csa --max-replicas 2
+exec hilo ops maintenance on web -t ops-csa
+exec hilo deploy -a web,worker -t ops-csa -x image=$IMAGE -x replicas=3
+stderr 'web → ops-csa/ops-csa-1\s+deployed\s+release web revision 2'
+stderr 'worker → ops-csa/ops-csa-1\s+deployed\s+release worker revision 2'
+exec kubectl -n ops-csa-1 get deployment web -o 'jsonpath={.spec.replicas}'
+stdout '^3$'
+exec kubectl -n ops-csa-1 get hpa worker -o 'jsonpath={.spec.maxReplicas} {.metadata.annotations.hilo/previous-max-replicas}'
+stdout '^5 5$'
+exec kubectl -n ops-csa-1 get service web -o 'jsonpath={.spec.selector}'
+stdout '^\{"app":"web"\}$'
+exec hilo ops maintenance off web -t ops-csa
+exec hilo ops scale workers -t ops-csa --restore
+exec kubectl -n ops-csa-1 get service web -o 'jsonpath={.spec.selector} {.metadata.annotations}'
+stdout '^\{"app":"web"\} '
+! stdout previous-selector
+exec kubectl -n ops-csa-1 get hpa worker -o 'jsonpath={.spec.maxReplicas} {.metadata.annotations}'
+stdout '^5 '
+! stdout previous-max-replicas
+
+-- targets.yaml --
+targets:
+  - name: ops
+    environment: staging
+    namespace: ops-1
+  - name: prod-ops
+    environment: production
+    namespace: ops-1
+  - name: ops-csa
+    environment: staging
+    namespace: ops-csa-1
+-- greeting.yaml --
+template::env:
+  GREETING: original
+-- greeting2.yaml --
+template::env:
+  GREETING: updated
+-- hilo-csa.yaml --
+apiVersion: hilo/v1
+
+paths:
+  data: data
+  charts: charts
+  templates: templates
+
+facts:
+  - name: region
+    value: "%{namespace}"
+    match: '^([a-z]+-[a-z]+-[0-9])'
+
+hierarchy:
+  - "env/%{environment}/%{namespace}/%{app}"
+  - "env/%{environment}/%{namespace}/_default"
+  - "env/%{environment}/_default"
+  - "app/%{app}"
+  - "_default"
+
+lookup:
+  rules:
+    - match: '^template::'
+      strategy: deep
+      mergeHashArrays: true
+
+secrets:
+  default: TEST
+
+chart:
+  name: "%{chart}-%{environment}"
+  version: "1.0.0"
+
+render:
+  valuesKey: config
+
+release:
+  wait: legacy
+  timeout: 3m
+  createNamespace: true
+  apply: client
+
+env:
+  configmap: web-env
+
+targets:
+  file: targets.yaml
+  fields: {cluster: cluster_name}
+  protect: {environment: [production]}
+  groups:
+    staging: ["stg-*"]
+  branches:
+    - match: '^main$'
+      group: staging
+    - match: '^sandbox/([a-z]+)'
+      targets: ["sbx-%{match:1}"]
+  export:
+    ENVIRONMENT: "%{environment}"
+    NAMESPACE: "%{namespace}"
+    GREETING: "%{greeting}"
+
+lint:
+  rules: [yaml, yaml11, fqdn, secrets]
+
+ops:
+  groups:
+    workers:
+      kinds: [Deployment, HorizontalPodAutoscaler]
+      match: worker
+  maintenance:
+    selector: {app: maintenance}
+
+plugins:
+  - name: test-secrets
+    path: plugins/test-secrets
+  - name: test-hook
+    path: plugins/test-hook
+  - name: greet
+    path: plugins/greet

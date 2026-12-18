@@ -1,0 +1,482 @@
+{
+  "$id": "https://github.com/ympons/hilo/schema/hilo.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "apiVersion": {
+      "const": "hilo/v1",
+      "description": "Must be hilo/v1.",
+      "type": "string"
+    },
+    "chart": {
+      "additionalProperties": false,
+      "properties": {
+        "apiVersion": {
+          "enum": [
+            "v1",
+            "v2"
+          ],
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "ignore": {
+          "description": "Glob patterns of chart source paths to skip.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "name": {
+          "type": "string"
+        },
+        "outputFile": {
+          "description": "Template file holding the chart sources, then the rendered manifests.",
+          "type": "string"
+        },
+        "sharedFile": {
+          "description": "Template file holding the shared templates.",
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "deploy": {
+      "additionalProperties": false,
+      "properties": {
+        "image": {
+          "additionalProperties": false,
+          "properties": {
+            "deployment": {
+              "description": "Template naming the Deployment whose running image is reused.",
+              "type": "string"
+            },
+            "fallback": {
+              "type": "string"
+            },
+            "key": {
+              "description": "Override that receives the chosen image.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "key"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "env": {
+      "additionalProperties": false,
+      "properties": {
+        "configmap": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "facts": {
+      "description": "Derived facts, evaluated in order.",
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "match": {
+            "description": "Regex; the fact becomes its first capture group when it matches.",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "value": {
+            "description": "Template over built-in and earlier facts.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "value"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "hierarchy": {
+      "description": "Data file paths without .yaml, most specific first.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "lint": {
+      "additionalProperties": false,
+      "properties": {
+        "fqdn": {
+          "additionalProperties": false,
+          "properties": {
+            "clusterDomain": {
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "paths": {
+          "description": "Default paths to lint; defaults to paths.data.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "rules": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "lookup": {
+      "additionalProperties": false,
+      "properties": {
+        "default": {
+          "enum": [
+            "first",
+            "deep"
+          ],
+          "type": "string"
+        },
+        "rules": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "match": {
+                "description": "Regex matched against the key.",
+                "type": "string"
+              },
+              "mergeHashArrays": {
+                "type": "boolean"
+              },
+              "shallowOverlay": {
+                "description": "Overlay a shallow merge after the deep merge, as Hiera 3 does with both the eyaml and yaml backends.",
+                "type": "boolean"
+              },
+              "strategy": {
+                "enum": [
+                  "first",
+                  "deep"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "match",
+              "strategy"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "ops": {
+      "additionalProperties": false,
+      "properties": {
+        "groups": {
+          "additionalProperties": {
+            "additionalProperties": false,
+            "properties": {
+              "exclude": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "kinds": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "match": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kinds"
+            ],
+            "type": "object"
+          },
+          "type": "object"
+        },
+        "health": {
+          "additionalProperties": false,
+          "properties": {
+            "exclude": {
+              "description": "Regexes of release names to skip.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "hosts": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "description": "Release name to host name.",
+              "type": "object"
+            },
+            "url": {
+              "description": "Template with %{release}, %{host} and target fields.",
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "maintenance": {
+          "additionalProperties": false,
+          "properties": {
+            "selector": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            }
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "paths": {
+      "additionalProperties": false,
+      "properties": {
+        "charts": {
+          "description": "Directory holding one directory of chart sources per chart.",
+          "type": "string"
+        },
+        "data": {
+          "description": "Directory holding the data hierarchy.",
+          "type": "string"
+        },
+        "templates": {
+          "description": "Directory of shared templates added to every chart.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "data"
+      ],
+      "type": "object"
+    },
+    "plugins": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "sha256": {
+            "description": "sha256 hex digest, or a map from os/arch to digest",
+            "oneOf": [
+              {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              },
+              {
+                "additionalProperties": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "type": "object"
+              }
+            ]
+          },
+          "source": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "release": {
+      "additionalProperties": false,
+      "properties": {
+        "apply": {
+          "enum": [
+            "auto",
+            "server",
+            "client"
+          ],
+          "type": "string"
+        },
+        "cleanupOnFail": {
+          "type": "boolean"
+        },
+        "createNamespace": {
+          "type": "boolean"
+        },
+        "historyMax": {
+          "type": "integer"
+        },
+        "name": {
+          "type": "string"
+        },
+        "rollbackOnFailure": {
+          "type": "boolean"
+        },
+        "timeout": {
+          "description": "Go duration, such as 10m or 90s",
+          "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$",
+          "type": "string"
+        },
+        "wait": {
+          "enum": [
+            "watcher",
+            "legacy",
+            "hookOnly"
+          ],
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "render": {
+      "additionalProperties": false,
+      "properties": {
+        "releaseName": {
+          "type": "string"
+        },
+        "valuesKey": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "secrets": {
+      "additionalProperties": false,
+      "properties": {
+        "default": {
+          "description": "Scheme for tokens without one, and for encrypt.",
+          "type": "string"
+        },
+        "kms": {
+          "additionalProperties": false,
+          "properties": {
+            "key": {
+              "description": "Key ID, ARN or alias used to encrypt.",
+              "type": "string"
+            },
+            "region": {
+              "description": "Template; defaults to the SDK region.",
+              "type": "string"
+            },
+            "role": {
+              "description": "IAM role to assume for KMS. Template over target fields and %{env:NAME}.",
+              "type": "string"
+            }
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "targets": {
+      "additionalProperties": false,
+      "properties": {
+        "branches": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "group": {
+                "type": "string"
+              },
+              "match": {
+                "type": "string"
+              },
+              "targets": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "match"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "export": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Variable name to template over target fields.",
+          "type": "object"
+        },
+        "fields": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "hilo field name to file field name.",
+          "type": "object"
+        },
+        "file": {
+          "type": "string"
+        },
+        "groups": {
+          "additionalProperties": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "description": "Group name to target name globs.",
+          "type": "object"
+        },
+        "key": {
+          "description": "Key of the target list in the file.",
+          "type": "string"
+        },
+        "lowercaseBranch": {
+          "type": "boolean"
+        },
+        "protect": {
+          "additionalProperties": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "description": "Field to glob values that make a target protected.",
+          "type": "object"
+        },
+        "sessionName": {
+          "description": "Template for the assumed-role session name.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    }
+  },
+  "required": [
+    "apiVersion",
+    "paths",
+    "hierarchy"
+  ],
+  "title": "hilo project configuration",
+  "type": "object"
+}

@@ -1,0 +1,50 @@
+# usage errors exit with 2
+exits 2 hilo render
+stderr 'no hilo.yaml found'
+
+fixture acme
+cd acme
+
+exits 2 hilo render
+stderr '--app is required'
+
+exits 2 hilo render -a web --bogus
+stderr 'unknown flag: --bogus'
+
+exits 2 hilo render -a web --stage nope
+stderr '--stage must be rendered or substituted'
+
+exits 2 hilo render -a web -t nowhere
+stderr 'unknown target "nowhere"'
+
+exits 2 hilo nosuchcommand
+stderr 'unknown command "nosuchcommand"'
+
+# an unsafe fact value is rejected before any path is built
+exits 2 hilo render -a ../etc -e staging -n stg-blue-1
+stderr 'app'
+
+# strict configuration decoding
+cp ../bad.yaml hilo.yaml
+exits 2 hilo render -a web
+stderr 'field unknownField not found'
+
+# configuration found from a subdirectory
+cp ../good.yaml hilo.yaml
+mkdir sub/dir
+cd sub/dir
+exec hilo lookup -a web -e staging -n stg-blue-1 replicas
+stdout '^2$'
+
+-- bad.yaml --
+apiVersion: hilo/v1
+paths: {data: data}
+hierarchy: [_default]
+unknownField: true
+-- good.yaml --
+apiVersion: hilo/v1
+paths: {data: data, charts: charts}
+hierarchy:
+  - "env/%{environment}/%{namespace}/%{app}"
+  - "app/%{app}"
+  - "_default"

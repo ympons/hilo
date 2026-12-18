@@ -1,0 +1,50 @@
+# ops checks its arguments before touching a cluster
+fixture acme
+cd acme
+
+exits 2 hilo ops scale workers -t stg-blue
+stderr 'pass exactly one of --max-replicas, --to-min and --restore'
+exits 2 hilo ops scale workers -t stg-blue --to-min --restore
+stderr 'pass exactly one of'
+exits 2 hilo ops scale workers -t stg-blue --max-replicas 0
+stderr '--max-replicas must be at least 1'
+exits 2 hilo ops scale nogroup -t stg-blue --to-min
+stderr 'unknown ops group "nogroup"'
+exits 2 hilo ops maintenance sideways web -t stg-blue
+stderr 'first argument must be on or off'
+exits 2 hilo ops maintenance on
+stderr 'accepts 2 arg'
+exits 2 hilo ops drain
+stderr 'requires at least 1 arg'
+exits 2 hilo ops apply-configmap -t stg-blue
+stderr '--app is required'
+exits 2 hilo ops restart
+stderr 'pass --target or --namespace'
+exits 2 hilo ops restart -t stg-blue -o xml
+stderr 'unknown output format'
+exits 2 hilo ops delete workers -t nowhere
+stderr 'unknown target "nowhere"'
+
+# a protected target needs --yes or --dry-run for changes
+exits 2 hilo ops restart -t prod
+stderr 'target prod is protected; pass --yes to change it'
+exits 2 hilo ops scale workers -t prod --to-min
+stderr 'target prod is protected'
+exits 2 hilo ops maintenance on web -t prod
+stderr 'target prod is protected'
+
+# health needs no cluster when given URLs: 2xx is up, anything else down
+httpstub UP 204
+httpstub DOWN 503
+exec hilo ops health $UP
+stdout '^http://127.0.0.1:\d+: Up$'
+exits 1 hilo ops health $UP $DOWN
+stdout ': Up$'
+stdout ': Down \(503\)$'
+exits 1 hilo ops health http://127.0.0.1:1/ --timeout 2s -o json
+stdout '"up": false'
+stdout '"error": '
+exits 2 hilo ops health
+stderr 'pass --target or --namespace'
+exits 2 hilo ops health -n default
+stderr 'pass URLs or set ops.health.url'

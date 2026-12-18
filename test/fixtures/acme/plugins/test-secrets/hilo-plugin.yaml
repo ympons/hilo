@@ -1,0 +1,8 @@
+apiVersion: hilo/v1
+name: test-secrets
+version: 1.0.0
+kind: secrets
+protocol: 1
+schemes: [TEST]
+exec: bin/testsecrets
+env: [HILO_TEST_DENY, HILO_TEST_STDERR]

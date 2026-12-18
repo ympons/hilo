@@ -1,0 +1,21 @@
+targets:
+  - name: stg-blue
+    environment: staging
+    namespace: stg-blue-1
+    region: us-east-1
+    greeting: hello blue
+  - name: stg-green
+    environment: staging
+    namespace: stg-green-1
+    region: us-east-1
+    greeting: hello green
+  - name: sbx-alice
+    environment: staging
+    namespace: sbx-alice-1
+    region: us-west-2
+  - name: prod
+    environment: production
+    namespace: prod-east-1
+    region: us-east-1
+    cluster_name: acme-prod
+    role: arn:aws:iam::000000000000:role/deploy

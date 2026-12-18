@@ -1,0 +1,17 @@
+# the schema printed by hilo is the published one, and needs no project
+exec hilo schema
+cmp stdout $FIXTURES/../../schema/hilo.schema.json
+stdout '"\$schema": "https://json-schema.org/draft/2020-12/schema"'
+exits 2 hilo schema extra
+stderr 'unknown command "extra"|accepts 0 arg'
+
+# shell completion needs no project either
+exec hilo completion bash
+stdout '__start_hilo'
+exec hilo completion zsh
+stdout '#compdef hilo'
+exec hilo completion fish
+stdout 'complete -c hilo'
+exec hilo __complete ops ''
+stdout '^restart\t'
+stdout '^drain\t'

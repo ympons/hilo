@@ -1,0 +1,40 @@
+fixture acme
+cd acme
+
+exec hilo lint
+stderr 'findings=0'
+! stdout .
+
+cp ../bad.yaml data/bad.yaml
+exits 1 hilo lint
+cmp stdout ../want/findings.txt
+
+exits 1 hilo lint --rules yaml -o json
+stdout '"rule": "yaml"'
+! stdout '"rule": "fqdn"'
+
+exits 2 hilo lint --rules nope
+stderr 'unknown lint rule "nope"'
+
+# placeholders: every name resolves for the given apps and targets
+rm data/bad.yaml
+exec hilo lint --rules placeholders -a web,worker --group staging
+stderr 'findings=0'
+exits 1 hilo lint --rules placeholders -a worker -c web -t stg-green
+stdout 'placeholders: worker on stg-green: service::port resolves to nothing'
+exits 2 hilo lint --rules placeholders
+stderr 'needs --app'
+
+-- bad.yaml --
+enabled: yes
+mode: 0644
+url: http://db.prod.svc:5432
+token: ENC[TEST,bm9wZQ==]
+k: 1
+k: 2
+-- want/findings.txt --
+data/bad.yaml:1: yaml11: YAML 1.1 reads yes as a boolean; quote it
+data/bad.yaml:2: yaml11: YAML 1.1 reads 0644 as an octal number; quote it or remove the leading 0
+data/bad.yaml:3: fqdn: db.prod.svc: use the fully qualified name db.prod.svc.cluster.local
+data/bad.yaml:4: secrets: decrypt with TEST: plugin test-secrets: invalid: not a TEST ciphertext
+data/bad.yaml:6: yaml: duplicate key "k" (first defined on line 5)

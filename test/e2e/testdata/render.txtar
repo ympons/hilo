@@ -1,0 +1,107 @@
+fixture acme
+cd acme
+
+# full render on a target: facts, hierarchy, deep merge, plugin secrets,
+# Helm templates, shared helpers and the post-render hook
+exec hilo render -a web -t stg-blue
+cmp stdout ../want/web-stg-blue.yaml
+! stderr .
+
+# substituted chart sources, before Helm
+exec hilo render -a web -t stg-blue --stage substituted
+stdout 'replicas: 2'
+stdout 'image: "registry.example.com/acme/web:latest"'
+stdout 'DB_PASSWORD: "blue-password"'
+stdout '\{\{- range \$k, \$v := index \.Values\.config "template::env" \}\}'
+
+# overrides shadow data; one-pass substitution inserts text verbatim
+exec hilo render -a web -t stg-blue -x 'replicas=7' -x 'image=x/%{replicas}' --stage substituted
+stdout 'replicas: 7'
+stdout 'image: "x/%\{replicas\}"'
+
+# --file keeps only matching chart sources
+exec hilo render -a web -t stg-blue --file service
+stdout 'kind: Service'
+! stdout 'kind: Deployment'
+
+# comment-only documents are dropped; shared helpers are available
+exec hilo render -a worker -t stg-green
+stdout 'replicas: 2'
+! stdout 'only a comment'
+stdout 'kind: HorizontalPodAutoscaler'
+
+# names that resolve to nothing: warning by default, error on request
+exec hilo render -a worker -t stg-green -c web --stage substituted
+stderr 'names that resolve to nothing'
+exits 1 hilo render -a worker -t stg-green -c web --missing error
+stderr 'service::port'
+
+# --compare-with
+exec hilo render -a web -t stg-blue --compare-with ../want/web-stg-blue.yaml
+stderr 'no differences'
+exits 1 hilo render -a web -t stg-green --compare-with ../want/web-stg-blue.yaml
+stderr '^\+  GREETING: "plain"'
+
+# HELM_NAMESPACE supplies the namespace
+env HELM_NAMESPACE=stg-blue-1
+exec hilo render -a web -e staging
+stdout 'GREETING: "blue"'
+stdout 'target: "none"'
+
+-- want/web-stg-blue.yaml --
+---
+# Source: web-staging/templates/hilo-output.yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: web-env
+data:
+  APP: "web"
+  GREETING: "blue"
+  LOG_LEVEL: "debug"
+  NAMESPACE: "stg-blue-1"
+  REGION: "stg-blue-1"
+  TOKEN: "blue-token"
+  DB_PASSWORD: "blue-password"
+---
+# Source: web-staging/templates/hilo-output.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+spec:
+  selector: {app: web}
+  ports:
+    - port: 80
+      targetPort: http
+---
+# Source: web-staging/templates/hilo-output.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  labels: {app: web}
+spec:
+  replicas: 2
+  selector:
+    matchLabels: {app: web}
+  template:
+    metadata:
+      labels: {app: web}
+    spec:
+      containers:
+        - name: web
+          image: "registry.example.com/acme/web:latest"
+          command: ["sh", "-c", "trap 'exit 0' TERM; while true; do sleep 1; done"]
+          ports:
+            - name: http
+              containerPort: 9090
+            - name: metrics
+              containerPort: 9100
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: hook-marker-web-staging
+data:
+  target: "stg-blue"

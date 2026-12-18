@@ -1,0 +1,39 @@
+mkdir dist/js
+cp app.js dist/js/app.js
+cp index.html dist/index.html
+
+env API_URL=https://api.stg.example.com
+exec hilo assets inject --dir dist --map map.yaml --env-file vars.env
+stdout 'changed 2 of 2 files'
+cmp dist/js/app.js want/app.js
+cmp dist/index.html want/index.html
+
+# idempotent: nothing left to replace
+exec hilo assets inject --dir dist --map map.yaml --env-file vars.env
+stdout 'changed 0 of 2 files'
+stderr 'literal not found'
+
+# an unset variable stops before any file changes
+cp app.js dist/js/app.js
+exits 2 hilo assets inject --dir dist --map map2.yaml
+stderr 'variables not set: TOKEN, UNSET_VAR'
+cmp dist/js/app.js app.js
+
+-- map.yaml --
+https://api.example.com: API_URL
+TOKEN_PLACEHOLDER: TOKEN
+-- map2.yaml --
+https://api.example.com: API_URL
+TOKEN_PLACEHOLDER: TOKEN
+other: UNSET_VAR
+-- vars.env --
+# from hilo env -o export
+export TOKEN='a&b|c'
+-- app.js --
+fetch("https://api.example.com/v1", {headers: {t: "TOKEN_PLACEHOLDER"}})
+-- index.html --
+<a href="https://api.example.com">api</a>
+-- want/app.js --
+fetch("https://api.stg.example.com/v1", {headers: {t: "a&b|c"}})
+-- want/index.html --
+<a href="https://api.stg.example.com">api</a>

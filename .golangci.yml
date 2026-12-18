@@ -1,0 +1,40 @@
+version: "2"
+
+run:
+  build-tags: [integration]
+
+linters:
+  default: standard
+  enable:
+    - bodyclose
+    - copyloopvar
+    - errorlint
+    - gosec
+    - misspell
+    - nilerr
+    - unconvert
+  settings:
+    gosec:
+      excludes:
+        - G104
+        - G204
+        - G304
+  exclusions:
+    presets: [std-error-handling]
+    rules:
+      - path: _test\.go
+        linters: [gosec, errcheck, nilerr]
+      - path: internal/cli/target\.go
+        text: G703
+        linters: [gosec]
+      - path: internal/cloud/aws/aws\.go
+        text: G101
+        linters: [gosec]
+      - path: ^test/
+        linters: [gosec, errcheck]
+
+formatters:
+  enable: [gofmt, goimports]
+  settings:
+    goimports:
+      local-prefixes: [github.com/ympons/hilo]

@@ -1,0 +1,28 @@
+# the example project in examples/basic works as its README shows
+fixture ../../examples/basic basic
+cd basic
+
+exec hilo target list
+stdout '^prod-us\s+production\s+us-east-1-prod\s+yes$'
+exec hilo lookup -a web -t stg-us replicas template::env
+stdout '^  REGION: us-east-1$'
+stdout '^  API_URL: http://api.example.svc.cluster.local:8080$'
+exec hilo render -a web -t stg-us -x image=registry.example.com/web:1.2.3
+stdout '^  name: web-env$'
+stdout '^    app.kubernetes.io/name: web-staging$'
+stdout 'image: "registry.example.com/web:1.2.3"'
+stdout 'LOG_LEVEL: "debug"'
+exec hilo render -a web -t prod-us -x image=registry.example.com/web:1.2.3
+stdout '^  replicas: 3$'
+exec hilo env -a web -t prod-us -x image=registry.example.com/web:1.2.3
+stdout '^LOG_LEVEL=warn$'
+exec hilo lint
+! stdout .
+exec hilo target from-branch main
+stdout '^stg-us\nstg-eu$'
+exec hilo target from-branch release/1.2
+stdout '^prod-us$'
+exec hilo package -a web -t stg-us -x image=registry.example.com/web:1.2.3 -d $WORK/out
+exists $WORK/out/web-staging-1.0.0.tgz
+exits 1 hilo deploy -a web -t prod-us
+stderr 'target prod-us is protected'

@@ -1,0 +1,4 @@
+apiVersion: v2
+name: "%{chart}-%{environment}"
+description: Web front end
+version: 0.0.0
