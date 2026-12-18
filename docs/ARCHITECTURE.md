@@ -1,5 +1,7 @@
 # Architecture
 
+This is the reference for how hilo works: its model, configuration, lookup rules, commands, plugin protocol and code. To learn hilo by using it, start with [Getting started](GETTING-STARTED.md). For why it works this way, see [Decisions](DECISIONS.md).
+
 ## What hilo is
 
 hilo turns hierarchical configuration data and chart sources into Helm releases. It does five things:
@@ -18,26 +20,54 @@ Non-goals:
 - It is not a new template language. Chart sources stay Helm templates.
 - It is not a secrets store or a continuous-delivery controller. It runs when you invoke it.
 
+## System context
+
+hilo runs where it is invoked, on a laptop or in a CI job. It reads a config repository and talks to three kinds of systems.
+
+```mermaid
+flowchart LR
+  user(["Operator or CI job"]) -- "hilo deploy, render, ops, …" --> hilo
+  subgraph repo["Config repository"]
+    cfg["hilo.yaml"]
+    data["Data hierarchy"]
+    src["Chart sources and<br/>shared templates"]
+    tgt["Targets file"]
+  end
+  repo --> hilo["<b>hilo</b><br/>one static binary<br/>with the Helm 4 SDK"]
+  hilo -- "releases, manifests,<br/>day-2 changes" --> k8s[("Kubernetes API")]
+  hilo -- "STS AssumeRole<br/>EKS DescribeCluster<br/>KMS Encrypt/Decrypt" --> aws[("AWS")]
+  hilo <-- "stdin/stdout<br/>JSON Lines" --> plugins["Plugin processes"]
+  helm["helm CLI"] -. "reads and rolls back<br/>the same releases" .-> k8s
+```
+
+- **Kubernetes.** Releases are stored the way Helm stores them, so `helm list`, `history` and `rollback` see hilo's releases.
+- **AWS.** Only when a target or the `KMS` secrets scheme needs it. Credentials come from the AWS SDK's default chain.
+- **Plugins.** Separate executables that hilo starts for commands, secret schemes and hooks. They never load into hilo's process.
+
 ## Pipeline
 
-```
-facts ──► hierarchy ──► lookup (first | deep) ◄── decrypt + interpolate per level
-                              │
-chart sources + shared ──► scan placeholders ──► substitute %{…}
-templates                                              │
-                                                       ▼
-                         render with Helm SDK (values = {valuesKey: looked-up values})
-                                                       │
-                         drop empty documents ──► post-render hooks
-                                                       │
-                         chart = Chart.yaml + pre-rendered manifests
-                                                       │
-                         ┌─────────────────────────────┴─────────────┐
-                         ▼                                           ▼
-                   package (.tgz)                      install or upgrade release(s)
-```
+`render`, `package` and `deploy` share one pipeline. Each stops at a different point.
 
-`render`, `package` and `deploy` share this pipeline. Each command stops at a different point.
+```mermaid
+%%{init: {"flowchart": {"wrappingWidth": 320}}}%%
+flowchart TB
+  src["Chart sources +<br/>shared templates"] --> scan["Scan for the names<br/>they reference"]
+  scan --> resolve["Resolve each name:<br/>override, then fact, then data lookup"]
+  subgraph data["Data lookup"]
+    direction LR
+    facts["Facts"] --> levels["Hierarchy levels<br/>(files)"] --> each["Each level:<br/>decrypt, then<br/>interpolate"] --> merge["Merge:<br/>first or deep"]
+  end
+  merge --> resolve
+  resolve --> sub["Substitute %{…}<br/>in the sources"]
+  resolve --> vals[".Values.#lt;valuesKey#gt;"]
+  sub --> render["Render with<br/>the Helm SDK"]
+  vals --> render
+  render --> post["Drop empty documents,<br/>run post-render hooks"]
+  post --> chart["Chart: Chart.yaml +<br/>pre-rendered manifests"]
+  chart --> r["render<br/>prints the manifests"]
+  chart --> p["package<br/>writes a .tgz"]
+  chart --> d["deploy<br/>installs or upgrades<br/>on each target"]
+```
 
 ## Concepts
 
@@ -343,12 +373,34 @@ A deploy expands into units:
 - with `--all-releases`, every release found in each namespace. A release's app and chart come from its `hilo.*` labels, falling back to the release name.
 
 Each unit runs these steps:
-1. Build the chart. The chart must pass the SDK's lint.
-2. With `--skip-unchanged`, skip the unit when the release's last revision is deployed and its `appVersion` equals the new one. A missing release, or one whose last revision failed or is pending, is deployed.
-3. When the upgrade would apply server-side, fail the unit if the release's HPAs or Services carry `ops scale` or `ops maintenance` changes (see [D20](DECISIONS.md#d20-refuse-server-side-upgrades-over-day-2-changes)).
-4. Run `pre-deploy` hooks; a non-zero exit fails the unit.
-5. Install or upgrade.
-6. Run `post-deploy` hooks; a failure is logged but doesn't change the unit's result.
+
+```mermaid
+sequenceDiagram
+  participant U as Unit
+  participant B as Build (project, chart)
+  participant H as Hook plugins
+  participant K as Kubernetes API
+  U->>U: Refuse a protected target without --yes
+  U->>K: Connect: target context, EKS token, or current kubeconfig
+  U->>K: Read the running image (deploy.image)
+  U->>B: Resolve facts, look up and decrypt values, render, lint
+  B->>H: post-render: manifests in, manifests out
+  U->>K: Read the last release (skip-unchanged, apply method)
+  U->>K: Check for day-2 changes (server-side upgrades only)
+  U->>H: pre-deploy event
+  U->>K: Install or upgrade with the Helm SDK, then wait
+  U->>H: post-deploy event, with the result
+```
+
+- A protected target needs `--yes`. Dry runs don't.
+- Cluster access comes from the target (see [Targets and credentials](#targets-and-credentials)).
+- The image is chosen as described in [Image](#image), unless an override already sets it.
+- The chart is built with the target's secrets placement, and must pass the SDK's lint.
+- With `--skip-unchanged`, the unit is skipped when the release's last revision is deployed and its `appVersion` equals the new one. A missing release, or one whose last revision failed or is pending, is deployed.
+- When the upgrade would apply server-side, the unit fails if the release's HPAs or Services carry `ops scale` or `ops maintenance` changes (see [D20](DECISIONS.md#d20-refuse-server-side-upgrades-over-day-2-changes)).
+- A `pre-deploy` hook that exits non-zero fails the unit.
+- The release is installed or upgraded with the options in [Release options](#release-options).
+- A failing `post-deploy` hook is logged but doesn't change the unit's result.
 
 Fan-out rules:
 - Up to `--concurrency` units run at once (default 1).
@@ -356,7 +408,7 @@ Fan-out rules:
 - Each unit's output is buffered and printed on stderr as one block, headed `APP → TARGET/NAMESPACE` (`APP → NAMESPACE` without a target), when the unit ends.
 - A summary on stderr lists every unit as deployed, unchanged, dry-run, failed or not started. With `-o json` or `-o yaml`, the results go to stdout instead.
 
-A unit on a protected target needs `--yes`. `--dry-run` renders and asks Helm for a dry run (`client` by default) without changing anything.
+`--dry-run` renders and asks Helm for a dry run (`client` by default) without changing anything.
 
 ## Targets and credentials
 
@@ -458,6 +510,20 @@ Plugins are external executables (see [D13](DECISIONS.md#d13-subprocess-plugins)
 | `secrets` | Long-lived process per run | JSON Lines over stdin/stdout (see below). It provides the schemes listed in its manifest. |
 | `hook` | `exec EVENT`, once per event | `post-render`: manifests on stdin, manifests on stdout. `pre-deploy` and `post-deploy`: an event object on stdin. |
 
+```mermaid
+flowchart LR
+  subgraph hilo["hilo process"]
+    cli["Command line"]
+    reg["Secrets registry"]
+    pipe["Render and deploy"]
+  end
+  cli -- "hilo NAME args…<br/>terminal passed through" --> cmdp["command plugin"]
+  reg <-- "JSON Lines over stdin/stdout<br/>one process per run" --> secp["secrets plugin"]
+  pipe -- "exec post-render: manifests<br/>exec pre-deploy, post-deploy: event" --> hookp["hook plugin"]
+```
+
+Every plugin runs as a child process with an allowlisted environment (below). A crash or hang in a plugin fails the step that called it, never hilo itself.
+
 **Manifest.** Each plugin has a `hilo-plugin.yaml`:
 
 ```yaml
@@ -546,58 +612,141 @@ plugin → {"id":"2","error":{"code":"denied","message":"…"}}
 - Changes to protected targets require `--yes`.
 - hilo sends no telemetry.
 
-## Code layout
+## Code organization
 
+### Repository layout
+
+| Path | Contents |
+|---|---|
+| `cmd/hilo/` | `main`: runs the root command and exits with its code. |
+| `internal/` | hilo's code, in the packages described below. Other modules can't import it. |
+| `pkg/pluginsdk/` | The only public Go API: protocol types and helpers for plugins written in Go. |
+| `schema/` | `hilo.schema.json`, generated from `internal/config` by `make schema`. |
+| `examples/basic/` | A complete example project. The getting started guide uses it, and tests run it. |
+| `docs/` | This reference, the decision records and the getting started guide. |
+| `test/` | Test suites that run the built binary or check the code as a whole (see [Testing](#testing)). |
+| `.github/` | CI and release workflows, and Dependabot. |
+
+### Package layers
+
+The packages under `internal/` form five layers. A package may import packages in its own layer or any lower one, never a higher one.
+
+```mermaid
+flowchart TB
+  main["cmd/hilo"] --> L4
+  subgraph L4["Commands"]
+    cli["cli"]
+  end
+  subgraph L3["Features"]
+    direction LR
+    deploy["deploy"] ~~~ ops["ops"] ~~~ target["target"] ~~~ plugin["plugin"]
+    lint["lint"] ~~~ assets["assets"] ~~~ envfile["envfile"]
+  end
+  subgraph L2["Build"]
+    direction LR
+    project["project"] ~~~ chart["chart"]
+  end
+  subgraph L1["Data"]
+    direction LR
+    hiera["hiera"] ~~~ facts["facts"] ~~~ subst["subst"] ~~~ secrets["secrets"]
+  end
+  subgraph L0["Foundation and adapters"]
+    direction LR
+    config["config"] ~~~ yamlx["yamlx"] ~~~ output["output"] ~~~ version["version"]
+    kube["kube"] ~~~ aws["cloud/aws"] ~~~ kms["secrets/kms"] ~~~ sdk["pkg/pluginsdk"]
+  end
+  L4 --> L3 --> L2 --> L1 --> L0
 ```
-cmd/hilo/                main: build the root command, exit with its code
-internal/cli/            cobra commands: flags and wiring only
-internal/config/         discovery, strict decoding, validation, config templates
-internal/facts/          built-in and derived facts
-internal/project/        a loaded project: lookup engine, secrets per target, chart builds
-internal/yamlx/          ordered YAML 1.2 decoding, duplicate-key and alias checks
-internal/hiera/          hierarchy, file cache, strategies, deep merge, interpolation
-internal/secrets/        ENC tokens, scheme registry, encrypt/decrypt/rotate/verify
-internal/secrets/kms/    built-in KMS scheme
-internal/subst/          placeholder scanning and substitution
-internal/chart/          source collection, Chart.yaml, render, package (Helm SDK)
-internal/deploy/         units, fan-out scheduler, image selection, releases
-internal/target/         targets file, branch rules, exports, credentials
-internal/cloud/aws/      STS, KMS and EKS clients, EKS tokens
-internal/kube/           REST config from target or kubeconfig, clients
-internal/ops/            day-2 commands
-internal/envfile/        env output formats
-internal/assets/         asset injection
-internal/lint/           lint rules
-internal/plugin/         manifests, install, verification, processes, protocol
-internal/output/         stdout/stderr writers, JSON, redaction, grouped output
-internal/version/        build information
-pkg/pluginsdk/           public helpers for plugin authors
-schema/                  hilo.schema.json, generated from internal/config
-test/harness/            builds hilo and test plugins, shared testscript commands
-test/e2e/                testscript scenarios against the built binary
-test/integration/        deploy and ops against a kind cluster, with Helm CLI interop
-test/compat/             lookup results recorded from Hiera, replayed and compared live
-test/plugins/            plugins used by the tests
-test/fixtures/           synthetic config repos
-examples/                a complete example config repo
+
+`hilo deploy` shows how the layers work together:
+1. `cli/deploy.go` parses flags and loads the project and its targets.
+2. It hands the units to `deploy.Runner`.
+3. For each unit, the runner gets cluster access from `target` and builds the chart with `project.Build`.
+4. `project` resolves facts and values with `facts`, `hiera` and `secrets`, and `chart` renders them with the Helm SDK.
+5. The runner installs the result with the Helm SDK and runs hooks through `plugin`.
+
+**Commands**
+
+| Package | Responsibility | Start at |
+|---|---|---|
+| `cli` | One file per command group. Parses flags, loads the project and targets, calls the packages below, writes results and maps errors to exit codes. | `root.go` (`App`, global flags, logging), then the command's file: `deploy.go`, `ops.go`, `target.go`, … |
+
+**Features**
+
+| Package | Responsibility | Start at |
+|---|---|---|
+| `deploy` | Expands units, runs them with bounded concurrency, picks images, installs or upgrades releases, checks for day-2 changes, prints the summary. | `run.go` (`Runner`), `release.go` (`UpgradeOrInstall`) |
+| `ops` | Day-2 operations against the Kubernetes API and Helm's release storage. | `ops.go` (`Ops`), `releases.go` (`Restore`, `RollbackStuck`, `Health`) |
+| `target` | The targets file, groups, branch rules and exports; AWS configuration, cluster access and EKS tokens for a target. | `target.go` (`Set`, `Target`), `access.go` (`Getter`, `Token`) |
+| `plugin` | Plugin manifests, install and verification, child processes, the secrets protocol client and hooks. | `plugin.go` (`Load`), `host.go` (`Host`), `run.go` (`Session`, `Hook`) |
+| `lint` | Lint rules over data files. | `lint.go` (`Files`) |
+| `assets` | `assets inject`: ordered literal replacement, confined to one directory. | `assets.go` |
+| `envfile` | ConfigMap data as dotenv, export or JSON. | `envfile.go` |
+
+**Build**
+
+| Package | Responsibility | Start at |
+|---|---|---|
+| `project` | A loaded project: the lookup engine and rules, secrets registries per target, and resolving and building one unit. | `project.go` (`Project`, `Resolve`, `Build`, `SecretsFor`) |
+| `chart` | Chart sources and `Chart.yaml`, substitution, rendering with the Helm SDK, Helm 3 compatibility, lint. | `build.go` (`Substitute`, `Built.Render`), `sources.go`, `compat.go`, `values.go` |
+
+**Data**
+
+| Package | Responsibility | Start at |
+|---|---|---|
+| `hiera` | The hierarchy: file cache, `first` and `deep` lookups, deep merge, interpolation functions, traces. | `engine.go` (`Engine`), `merge.go` (`DeepMerge`), `interpolate.go` |
+| `facts` | Built-in and derived facts, and the safe character set for fact values. | `facts.go` (`Resolve`) |
+| `subst` | Finds the names chart sources reference and substitutes `%{…}`. | `subst.go` (`Scanner`, `NewResolver`) |
+| `secrets` | `ENC[…]` tokens, the scheme registry, decrypt-once caching, redaction of plaintexts, rotate and verify. | `secrets.go` (`Registry`, `Scheme`), `files.go` |
+
+**Foundation and adapters**
+
+| Package | Responsibility | Start at |
+|---|---|---|
+| `config` | `hilo.yaml` types, discovery, strict decoding, validation, defaults, config templates and the JSON Schema. | `config.go`, `discover.go`, `template.go` (`Expand`), `schema.go` |
+| `yamlx` | YAML 1.2 decoding into ordered maps, duplicate-key and alias checks, errors with line numbers. | `yamlx.go`, `map.go` (`Map`) |
+| `output` | Output formats, exit codes, log handlers, redaction. | `format.go`, `exit.go`, `redact.go` |
+| `version` | Build information set at link time. | `version.go` |
+| `kube` | Kubernetes client configuration from a kubeconfig, or from an endpoint, CA and refreshing token. | `kube.go` (`FromKubeconfig`, `FromToken`) |
+| `cloud/aws` | AWS configuration, AssumeRole, EKS `DescribeCluster` and tokens, `credential_process` output. | `aws.go` |
+| `secrets/kms` | The built-in `KMS` scheme. | `kms.go` |
+| `pkg/pluginsdk` | Protocol and manifest types, and the request loop for Go plugins. | `protocol.go`, `serve.go` (`ServeSecrets`, `ReadEvent`) |
+
+### Rules
+
+- Imports point to the same or a lower layer. `test/arch` enforces this, and fails when a new package has no layer.
+- `config`, `yamlx`, `output`, `hiera`, `facts`, `subst` and `secrets` depend on no Helm, Kubernetes or AWS SDK; `test/arch` enforces this too. They are tested with in-memory data and fake schemes.
+- Cloud and Kubernetes access go through small interfaces declared where they are used, such as `target.Cloud` and `kms.API`, so tests use fakes.
+- `pkg/pluginsdk` is the only public API. Everything else can change between releases.
+
+## Testing
+
+| Suite | Location | What it checks | Run with |
+|---|---|---|---|
+| Unit and fuzz | Next to the code | Each package on its own. Interpolation, `ENC` token parsing and env file round trips are also fuzzed. | `make test` |
+| Hiera compatibility | `test/compat` | Lookup results equal those recorded from Hiera 3.12, hiera-eyaml 3.4 and deep_merge 1.2.2. The live mode compares random data trees with Ruby Hiera directly. | `make compat`, `make compat-live` |
+| End to end | `test/e2e` | Every command of the built binary, with its output and exit codes, using fake AWS endpoints and test plugins. | `make e2e` |
+| Getting started | `test/e2e` | The guide's examples print what the guide shows. | `make e2e` |
+| Architecture | `test/arch` | The package layering above. | `make test` |
+| Integration | `test/integration` | Deploy, ops and drain on a real kind cluster, and Helm 3 and Helm 4 CLIs working with hilo's releases. | `make integration` |
+
+`make test` runs every suite except integration and live compatibility. CI runs all of them except live compatibility.
+
+## Releases
+
+A `v*` tag starts the release workflow:
+
+```mermaid
+flowchart LR
+  tag["Tag v*"] --> tests["Run the tests"] --> gr["goreleaser"]
+  gr --> bins["Archives: linux/amd64,<br/>linux/arm64, darwin/arm64"]
+  gr --> img["Image: ghcr.io,<br/>linux/amd64 + arm64"]
+  gr --> sbom["SBOM per archive"]
+  bins --> sums["checksums.txt"] --> sig["cosign bundle<br/>checksums.txt.sigstore.json"]
+  img --> isig["cosign image signature"]
+  bins --> prov["Build provenance<br/>attestation"]
 ```
 
-Dependencies point one way: `cli` → feature packages (`chart`, `deploy`, `target`, `ops`, `lint`, …) → core (`config`, `facts`, `hiera`, `secrets`, `output`).
-- `hiera`, `facts` and `subst` import neither the Helm SDK nor any cloud SDK. They are tested with in-memory data and fake schemes.
-- Cloud and Kubernetes access go through interfaces declared where they are used.
-
-## Testing and releases
-
-**Tests**
-- Unit tests sit next to the code.
-- Lookup semantics have table tests whose expectations were recorded from the reference implementation. The recorder is not part of the build.
-- Interpolation and ENC token parsing are fuzz-tested.
-- `test/e2e` drives the binary with testscript.
-- `test/integration` deploys to a kind cluster in CI, and checks that Helm 3 and Helm 4 CLIs can list, read and roll back hilo's releases.
-- `test/compat` replays recorded Hiera results; `make compat-live` compares random data trees with Ruby Hiera directly.
-
-**Releases**
-- Built with goreleaser as static binaries (`CGO_ENABLED=0`) for linux/amd64, linux/arm64 and darwin/arm64, plus a container image for both linux platforms.
-- Checksums are signed keylessly with cosign.
-- Each release ships an SBOM and build provenance.
+- Binaries are static (`CGO_ENABLED=0`).
+- Signatures are keyless: they name the workflow that built the release (see [Getting started](GETTING-STARTED.md#1-install) to verify one).
 - `hilo version` prints the version, commit, build date, Go version, Helm SDK version and plugin protocol version.
