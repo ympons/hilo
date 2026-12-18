@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -108,10 +109,15 @@ func createKind(tmp, name string) error {
 	if err := command("kind", "create", "cluster", "--name", name, "--kubeconfig", kubeconfig, "--config", cfg, "--wait", "180s"); err != nil {
 		return err
 	}
-	if err := command("docker", "pull", image); err != nil {
+	platform := "linux/" + runtime.GOARCH
+	if err := command("docker", "pull", "--platform", platform, image); err != nil {
 		return err
 	}
-	return command("kind", "load", "docker-image", image, "--name", name)
+	archive := filepath.Join(tmp, "image.tar")
+	if err := command("docker", "save", "--platform", platform, "-o", archive, image); err != nil {
+		return err
+	}
+	return command("kind", "load", "image-archive", archive, "--name", name)
 }
 
 // checkKind refuses clusters that are not kind: the scripts drain nodes.
