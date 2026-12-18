@@ -371,9 +371,9 @@ func TestSessionOutOfOrder(t *testing.T) {
 }
 
 func TestSessionResponses(t *testing.T) {
-	setTimeouts(t, 300*time.Millisecond, time.Second)
 	h := newHarness(t)
 	s := h.start(fakePlugin(t, "raw", pluginsdk.KindSecrets, "T"))
+	setTimeouts(t, 300*time.Millisecond, time.Second)
 	ctx := context.Background()
 	cases := map[string]string{
 		"noplain":        "plugin fake: response has no plaintext",
@@ -445,7 +445,6 @@ func TestSessionCrash(t *testing.T) {
 }
 
 func TestSessionHandshake(t *testing.T) {
-	setTimeouts(t, 500*time.Millisecond, time.Second)
 	cases := []struct {
 		name, mode, hello, want string
 	}{
@@ -458,6 +457,9 @@ func TestSessionHandshake(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.mode == "silent" {
+				setTimeouts(t, 500*time.Millisecond, time.Second)
+			}
 			h := newHarness(t)
 			t.Setenv("HILO_FAKE_HELLO", tc.hello)
 			start := time.Now()
