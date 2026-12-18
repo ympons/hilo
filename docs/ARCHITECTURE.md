@@ -597,7 +597,7 @@ Dependencies point one way: `cli` → feature packages (`chart`, `deploy`, `targ
 - `test/compat` replays recorded Hiera results; `make compat-live` compares random data trees with Ruby Hiera directly.
 
 **Releases**
-- Built with goreleaser as static binaries (`CGO_ENABLED=0`) for linux and darwin, on amd64 and arm64, plus a container image.
+- Built with goreleaser as static binaries (`CGO_ENABLED=0`) for linux/amd64, linux/arm64 and darwin/arm64, plus a container image for both linux platforms.
 - Checksums are signed keylessly with cosign.
 - Each release ships an SBOM and build provenance.
 - `hilo version` prints the version, commit, build date, Go version, Helm SDK version and plugin protocol version.
