@@ -28,7 +28,8 @@ Each record gives the decision, the reasons for it, and what follows from it. Al
   - server-side apply is the default for new installs (configurable, see D10);
   - the `watcher` wait strategy needs `list` and `watch` permissions (`release.wait: legacy` avoids that);
   - `--atomic` is now `rollbackOnFailure`.
-- Chart sources that render differently under Helm 4 must be fixed in the sources. While Helm 3 tooling still renders the same repo, the fix must work under both versions.
+- hilo keeps the Helm 3 rendering behaviors that chart sources depend on: how user values merge, trailing whitespace trimmed from each manifest, and nested `.Chart` fields as plain dictionaries. Other sources that render differently under Helm 4 must be fixed in the sources. While Helm 3 tooling still renders the same repo, the fix must work under both versions.
+- The SDK names its field manager after the running binary. hilo sets it to `helm` (see D19).
 
 ## D3. Not a Helm plugin
 
@@ -69,8 +70,8 @@ These Hiera features are not supported, and configuration that uses them is reje
   - the encrypted backend merges shallowly;
   - the plain backend does not decrypt;
   - so some nested values stay encrypted and some lists hold both forms.
-- hilo merges once and decrypts everywhere, so its output differs from such setups in exactly those places.
-- The difference is a fix. Review it with `render --compare-with` before switching.
+- A `deep` rule with `shallowOverlay` reproduces the shape of that result, but hilo still decrypts every value.
+- Without `shallowOverlay`, hilo merges once, so its output differs from such setups wherever the shallow merge dropped keys. Review the difference with `render --compare-with` before dropping the option.
 
 ## D5. Interpolation scope is facts and overrides
 
@@ -138,7 +139,7 @@ These Hiera features are not supported, and configuration that uses them is reje
 
 **Consequences.**
 - Anything that still looks like a template action after the first pass is evaluated a second time.
-- `helm get manifest` for the release matches `hilo render`.
+- `helm get manifest` for the release shows the documents of `hilo render`, each under one more `# Source:` comment that the second render adds.
 - Chart dependencies and library archives are not supported.
 
 ## D10. Explicit release options
@@ -275,3 +276,32 @@ Alternatives considered and rejected:
 **Why.** It is permissive and grants patents explicitly. Helm and Kubernetes, which hilo links, use the same license.
 
 **Consequences.** Contributions are accepted under the same license.
+
+## D19. Field managers: `helm` for releases, `hilo` for day-2 changes
+
+**Decision.**
+- Releases are applied with the field manager `helm`, the one the Helm CLI uses.
+- Day-2 changes that override a release for a while (restart, scale, maintenance, drain) use the field manager `hilo`.
+- Commands that put release content back (`ops restore`, `ops apply-configmap`) use `helm`, and apply the way the release was last applied: server-side apply for releases applied server-side, create or update otherwise.
+
+**Why.**
+- The Helm 4 SDK names its field manager after the running binary. Under server-side apply, fields owned by `hilo` conflict with a later `helm upgrade` or `helm rollback`, so the Helm CLI could no longer manage hilo's releases (D3).
+- A create or update by `helm` and an apply by `helm` are still different owners. Restored objects must be owned the way the next deploy will apply them, or that deploy conflicts.
+- A separate manager for temporary overrides shows in `managedFields` who changed what.
+
+**Consequences.**
+- The Helm 4 CLI can upgrade and roll back hilo's releases, and both Helm 3 and Helm 4 list and read them.
+- Day-2 overrides conflict with server-side upgrades (see D20).
+
+## D20. Refuse server-side upgrades over day-2 changes
+
+**Decision.** Before an upgrade that applies server-side, `deploy` checks the release's HPAs and Services for the annotations that `ops scale` and `ops maintenance` leave. If any has one, the unit fails before `pre-deploy` hooks run, with a message naming the objects.
+
+**Why.**
+- A server-side apply that touches fields owned by `hilo` fails with a conflict. Helm's rollback after that failure hits the same conflict, so the release is left failed.
+- Forcing the apply would silently end a scale-down or a maintenance window.
+- Client-side apply (Helm 3's three-way merge) never conflicts: it overwrites the override with the chart's value. That is the existing behavior where releases are applied client-side.
+
+**Consequences.**
+- Undo the change (`ops scale --restore`, `ops maintenance off`) before deploying, or set `release.apply: client` to have deploys overwrite it.
+- When the deploy credentials can't list HPAs or Services, the check is skipped with a warning.

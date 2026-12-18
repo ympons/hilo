@@ -1,0 +1,44 @@
+# the built-in KMS scheme against a fake endpoint
+fixture acme
+cd acme
+cp ../kms.yaml hilo.yaml
+fakeaws
+
+stdin ../plain.txt
+exec hilo secrets encrypt
+stdout '^ENC\[KMS,'
+cp stdout token.txt
+grep 'kms Encrypt key=alias/acme creds=AKIABASE' $WORK/aws.log
+
+stdin token.txt
+exec hilo secrets decrypt
+stdout '^kms plaintext$'
+
+# --key and --role
+stdin ../plain.txt
+exec hilo secrets encrypt --key alias/other --role arn:aws:iam::000000000000:role/kms
+grep 'sts AssumeRole role=arn:aws:iam::000000000000:role/kms session=hilo-secrets' $WORK/aws.log
+grep 'kms Encrypt key=alias/other creds=ASIAASSUMED' $WORK/aws.log
+
+# a target's role is used for its secrets (secrets.kms.role)
+exec hilo secrets verify --target prod
+grep 'sts AssumeRole role=arn:aws:iam::000000000000:role/deploy' $WORK/aws.log
+grep 'kms Decrypt key= creds=ASIAASSUMED' $WORK/aws.log
+
+-- plain.txt --
+kms plaintext
+-- kms.yaml --
+apiVersion: hilo/v1
+paths: {data: ../kmsdata}
+hierarchy: [_default]
+secrets:
+  default: KMS
+  kms:
+    key: alias/acme
+    region: "%{region}"
+    role: "%{role}"
+targets:
+  file: targets.yaml
+  fields: {cluster: cluster_name}
+-- kmsdata/_default.yaml --
+secret: ENC[KMS,ZmFrZWttc3xhbGlhcy9hY21lfHRvcC1zZWNyZXQ=]

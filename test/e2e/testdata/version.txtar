@@ -1,0 +1,12 @@
+# version needs no project configuration
+exec hilo version
+stdout '^hilo '
+stdout 'plugin protocol: 1'
+stdout 'helm sdk: +v4\.'
+! stderr .
+
+exec hilo version -o json
+stdout '"pluginProtocol": 1'
+
+exits 2 hilo version -o xml
+stderr 'unknown output format "xml"'

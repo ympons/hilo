@@ -1,0 +1,213 @@
+# Releases installed by hilo on a real cluster: install, skip-unchanged,
+# upgrade, image reuse, dry runs, failure rollback, Helm CLI interop, fan-out,
+# hooks, protected targets and stuck releases.
+
+exec kubectl delete namespace stg-blue-1 stg-green-1 --ignore-not-found --wait --timeout 120s
+fixture acme
+cd acme
+cp ../hilo.yaml hilo.yaml
+env HOOK_LOG=$WORK/hooks.log
+
+# install: secrets decrypted by the plugin, post-render hook applied,
+# fallback image used because no Deployment exists yet
+exec hilo deploy -a web -t stg-blue --app-version 1
+stderr 'web → stg-blue/stg-blue-1\s+deployed\s+release web revision 1'
+stderr '^image ref=busybox:1.37 from=fallback'
+exec kubectl -n stg-blue-1 get deployment web -o 'jsonpath={.spec.replicas} {.spec.template.spec.containers[0].image} {.status.readyReplicas}'
+stdout '^2 busybox:1.37 2$'
+exec kubectl -n stg-blue-1 get configmap web-env -o 'jsonpath={.data.DB_PASSWORD} {.data.GREETING} {.data.TOKEN} {.data.NAMESPACE}'
+stdout '^blue-password blue blue-token stg-blue-1$'
+exec kubectl -n stg-blue-1 get configmap hook-marker-web-staging -o 'jsonpath={.data.target}'
+stdout '^stg-blue$'
+exec kubectl -n stg-blue-1 get service web -o 'jsonpath={.spec.ports[0].port} {.spec.ports[0].targetPort}'
+stdout '^80 http$'
+
+# deploy hooks saw the release before and after
+grep '"event":"pre-deploy".*"release":\{"name":"web","namespace":"stg-blue-1","chart":"web-staging","version":"1.0.0","appVersion":"1"\}' $HOOK_LOG
+grep '"event":"post-deploy".*"status":"deployed"' $HOOK_LOG
+
+# the Helm 3 and Helm 4 CLIs read hilo's release
+[exec:helm3] exec helm3 -n stg-blue-1 list -o json
+[exec:helm3] stdout '"name":"web","namespace":"stg-blue-1","revision":"1",.*"status":"deployed","chart":"web-staging-1.0.0","app_version":"1"'
+[exec:helm4] exec helm4 -n stg-blue-1 list -o json
+[exec:helm4] stdout '"name":"web","namespace":"stg-blue-1","revision":"1",.*"status":"deployed","chart":"web-staging-1.0.0","app_version":"1"'
+[exec:helm3] exec helm3 -n stg-blue-1 get values web --all -o json
+[exec:helm3] stdout '"replicas":2'
+
+# skip-unchanged keeps a deployed release whose appVersion matches
+exec hilo deploy -a web -t stg-blue --skip-unchanged --app-version 1
+stderr 'web → stg-blue/stg-blue-1\s+unchanged\s+release web revision 1'
+
+# a new appVersion upgrades; the running image is reused
+exec hilo deploy -a web -t stg-blue --skip-unchanged --app-version 2
+stderr 'web → stg-blue/stg-blue-1\s+deployed\s+release web revision 2'
+stderr '^image ref=busybox:1.37 from="deployment web"'
+
+# --image wins over the running image
+exec hilo deploy -a web -t stg-blue --image docker.io/library/$IMAGE
+stderr 'revision 3'
+exec kubectl -n stg-blue-1 get deployment web -o 'jsonpath={.spec.template.spec.containers[0].image}'
+stdout '^docker.io/library/busybox:1.37$'
+exec hilo deploy -a web -t stg-blue --app-version 3
+stderr '^image ref=docker.io/library/busybox:1.37 from="deployment web"'
+stderr 'revision 4'
+
+# client and server dry runs change nothing
+exec hilo deploy -a web -t stg-blue -x replicas=1 --dry-run
+stderr 'web → stg-blue/stg-blue-1\s+dry-run'
+exec hilo deploy -a web -t stg-blue -x replicas=1 --dry-run=server
+stderr 'web → stg-blue/stg-blue-1\s+dry-run'
+exec kubectl -n stg-blue-1 get deployment web -o 'jsonpath={.spec.replicas}'
+stdout '^2$'
+[exec:helm3] exec helm3 -n stg-blue-1 history web -o json
+[exec:helm3] ! stdout '"revision":5'
+
+# an upgrade the API server rejects fails and rolls back
+! exec hilo deploy -a web -t stg-blue -x replicas=-1
+stderr 'web → stg-blue/stg-blue-1\s+failed'
+stderr 'spec.replicas'
+grep '"event":"post-deploy".*"status":"failed"' $HOOK_LOG
+exec kubectl -n stg-blue-1 get deployment web -o 'jsonpath={.spec.replicas}'
+stdout '^2$'
+[exec:helm3] exec helm3 -n stg-blue-1 history web --max 1 -o json
+[exec:helm3] stdout '"status":"deployed".*"description":"Rollback to 4"'
+
+# a release rolled back with the Helm CLI upgrades normally with hilo
+[exec:helm4] exec helm4 -n stg-blue-1 rollback web 1 --wait=legacy --timeout 60s
+[exec:helm4] exec kubectl -n stg-blue-1 get deployment web -o 'jsonpath={.spec.template.spec.containers[0].image}'
+[exec:helm4] stdout '^busybox:1.37$'
+exec hilo deploy -a web -t stg-blue --app-version 4
+stderr 'web → stg-blue/stg-blue-1\s+deployed'
+[exec:helm3] exec helm3 -n stg-blue-1 status web -o json
+[exec:helm3] stdout '"status":"deployed"'
+
+# a protected target is refused without --yes, before any cluster access
+! exec hilo deploy -a web -t prod
+stderr 'target prod is protected; pass --yes to deploy to it'
+
+# fan-out over a group deploys every app to every target
+exec hilo deploy -a web,worker --group staging --concurrency 4
+stderr 'web → stg-blue/stg-blue-1\s+deployed'
+stderr 'worker → stg-blue/stg-blue-1\s+deployed\s+release worker revision 1'
+stderr 'web → stg-green/stg-green-1\s+deployed\s+release web revision 1'
+stderr 'worker → stg-green/stg-green-1\s+deployed\s+release worker revision 1'
+exec kubectl -n stg-green-1 get configmap web-env -o 'jsonpath={.data.GREETING} {.data.DB_PASSWORD}'
+stdout '^plain s3cr3t-default$'
+exec kubectl -n stg-green-1 get deployment worker -o 'jsonpath={.status.readyReplicas}'
+stdout '^2$'
+
+# --all-releases redeploys what a namespace holds, as JSON
+exec hilo deploy --all-releases -t stg-green -o json
+stdout '"unit": "web → stg-green/stg-green-1"'
+stdout '"unit": "worker → stg-green/stg-green-1"'
+! stdout '"status": "failed"'
+
+# a deploy killed while waiting leaves the release pending; ops
+# rollback-stuck returns it to its last deployed revision
+! exec hilo deploy -a web -t stg-blue --image registry.invalid/none:1 &stuck&
+eventually 30s kubectl -n stg-blue-1 get secret -l owner=helm,name=web,status=pending-upgrade -o name --no-headers
+sleep 3s
+kill -KILL stuck
+wait stuck
+exec kubectl -n stg-blue-1 get secret -l owner=helm,name=web,status=pending-upgrade -o name
+stdout 'sh.helm.release.v1.web.v'
+exec hilo ops rollback-stuck -t stg-blue --dry-run
+stdout '^Release/web\s+rollback \(dry run\)\s+revision \d+ \(pending-upgrade\) → \d+$'
+exec kubectl -n stg-blue-1 get secret -l owner=helm,name=web,status=pending-upgrade -o name
+stdout 'sh.helm.release.v1.web.v'
+exec hilo ops rollback-stuck -t stg-blue
+stdout '^Release/web\s+rollback\s+revision \d+ \(pending-upgrade\) → \d+$'
+exec kubectl -n stg-blue-1 get secret -l owner=helm,name=web,status=deployed -o name
+stdout '^secret/sh.helm.release.v1.web.v\d+$'
+[exec:helm3] exec helm3 -n stg-blue-1 status web -o json
+[exec:helm3] stdout '"status":"deployed"'
+exec kubectl -n stg-blue-1 get deployment web -o 'jsonpath={.spec.template.spec.containers[0].image}'
+! stdout 'registry.invalid'
+exec hilo ops rollback-stuck -t stg-blue
+! stdout .
+stderr 'no release is stuck'
+
+-- hilo.yaml --
+apiVersion: hilo/v1
+
+paths:
+  data: data
+  charts: charts
+  templates: templates
+
+facts:
+  - name: region
+    value: "%{namespace}"
+    match: '^([a-z]+-[a-z]+-[0-9])'
+
+hierarchy:
+  - "env/%{environment}/%{namespace}/%{app}"
+  - "env/%{environment}/%{namespace}/_default"
+  - "env/%{environment}/_default"
+  - "app/%{app}"
+  - "_default"
+
+lookup:
+  rules:
+    - match: '^template::'
+      strategy: deep
+      mergeHashArrays: true
+
+secrets:
+  default: TEST
+
+chart:
+  name: "%{chart}-%{environment}"
+  version: "1.0.0"
+
+render:
+  valuesKey: config
+
+release:
+  wait: legacy
+  timeout: 40s
+  createNamespace: true
+
+deploy:
+  image:
+    key: image
+    deployment: "%{app}"
+    fallback: "%{env:IMAGE}"
+
+env:
+  configmap: web-env
+
+targets:
+  file: targets.yaml
+  fields: {cluster: cluster_name}
+  protect: {environment: [production]}
+  groups:
+    staging: ["stg-*"]
+  branches:
+    - match: '^main$'
+      group: staging
+    - match: '^sandbox/([a-z]+)'
+      targets: ["sbx-%{match:1}"]
+  export:
+    ENVIRONMENT: "%{environment}"
+    NAMESPACE: "%{namespace}"
+    GREETING: "%{greeting}"
+
+lint:
+  rules: [yaml, yaml11, fqdn, secrets]
+
+ops:
+  groups:
+    workers:
+      kinds: [Deployment, HorizontalPodAutoscaler]
+      match: worker
+  maintenance:
+    selector: {app: maintenance}
+
+plugins:
+  - name: test-secrets
+    path: plugins/test-secrets
+  - name: test-hook
+    path: plugins/test-hook
+  - name: greet
+    path: plugins/greet

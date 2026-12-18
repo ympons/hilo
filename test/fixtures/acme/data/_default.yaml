@@ -1,0 +1,10 @@
+replicas: 1
+log_level: info
+image: registry.example.com/acme/%{app}:latest
+db::password: ENC[TEST,aGlsby10ZXN0OnMzY3IzdC1kZWZhdWx0]
+template::env:
+  LOG_LEVEL: "%{hiera('log_level')}"
+  REGION: "%{region}"
+  NAMESPACE: "%{namespace}"
+template::ports:
+  http: 8080

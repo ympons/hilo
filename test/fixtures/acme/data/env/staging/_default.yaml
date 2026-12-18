@@ -1,0 +1,2 @@
+log_level: debug
+api::url: http://api.stg.svc.cluster.local:8080

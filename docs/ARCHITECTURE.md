@@ -1,5 +1,7 @@
 # Architecture
 
+This is the reference for how hilo works: its model, configuration, lookup rules, commands, plugin protocol and code. To learn hilo by using it, start with [Getting started](GETTING-STARTED.md). For why it works this way, see [Decisions](DECISIONS.md).
+
 ## What hilo is
 
 hilo turns hierarchical configuration data and chart sources into Helm releases. It does five things:
@@ -18,26 +20,54 @@ Non-goals:
 - It is not a new template language. Chart sources stay Helm templates.
 - It is not a secrets store or a continuous-delivery controller. It runs when you invoke it.
 
+## System context
+
+hilo runs where it is invoked, on a laptop or in a CI job. It reads a config repository and talks to three kinds of systems.
+
+```mermaid
+flowchart LR
+  user(["Operator or CI job"]) -- "hilo deploy, render, ops, …" --> hilo
+  subgraph repo["Config repository"]
+    cfg["hilo.yaml"]
+    data["Data hierarchy"]
+    src["Chart sources and<br/>shared templates"]
+    tgt["Targets file"]
+  end
+  repo --> hilo["<b>hilo</b><br/>one static binary<br/>with the Helm 4 SDK"]
+  hilo -- "releases, manifests,<br/>day-2 changes" --> k8s[("Kubernetes API")]
+  hilo -- "STS AssumeRole<br/>EKS DescribeCluster<br/>KMS Encrypt/Decrypt" --> aws[("AWS")]
+  hilo <-- "stdin/stdout<br/>JSON Lines" --> plugins["Plugin processes"]
+  helm["helm CLI"] -. "reads and rolls back<br/>the same releases" .-> k8s
+```
+
+- **Kubernetes.** Releases are stored the way Helm stores them, so `helm list`, `history` and `rollback` see hilo's releases.
+- **AWS.** Only when a target or the `KMS` secrets scheme needs it. Credentials come from the AWS SDK's default chain.
+- **Plugins.** Separate executables that hilo starts for commands, secret schemes and hooks. They never load into hilo's process.
+
 ## Pipeline
 
-```
-facts ──► hierarchy ──► lookup (first | deep) ◄── decrypt + interpolate per level
-                              │
-chart sources + shared ──► scan placeholders ──► substitute %{…}
-templates                                              │
-                                                       ▼
-                         render with Helm SDK (values = {valuesKey: looked-up values})
-                                                       │
-                         drop empty documents ──► post-render hooks
-                                                       │
-                         chart = Chart.yaml + pre-rendered manifests
-                                                       │
-                         ┌─────────────────────────────┴─────────────┐
-                         ▼                                           ▼
-                   package (.tgz)                      install or upgrade release(s)
-```
+`render`, `package` and `deploy` share one pipeline. Each stops at a different point.
 
-`render`, `package` and `deploy` share this pipeline. Each command stops at a different point.
+```mermaid
+%%{init: {"flowchart": {"wrappingWidth": 320}}}%%
+flowchart TB
+  src["Chart sources +<br/>shared templates"] --> scan["Scan for the names<br/>they reference"]
+  scan --> resolve["Resolve each name:<br/>override, then fact, then data lookup"]
+  subgraph data["Data lookup"]
+    direction LR
+    facts["Facts"] --> levels["Hierarchy levels<br/>(files)"] --> each["Each level:<br/>decrypt, then<br/>interpolate"] --> merge["Merge:<br/>first or deep"]
+  end
+  merge --> resolve
+  resolve --> sub["Substitute %{…}<br/>in the sources"]
+  resolve --> vals[".Values.#lt;valuesKey#gt;"]
+  sub --> render["Render with<br/>the Helm SDK"]
+  vals --> render
+  render --> post["Drop empty documents,<br/>run post-render hooks"]
+  post --> chart["Chart: Chart.yaml +<br/>pre-rendered manifests"]
+  chart --> r["render<br/>prints the manifests"]
+  chart --> p["package<br/>writes a .tgz"]
+  chart --> d["deploy<br/>installs or upgrades<br/>on each target"]
+```
 
 ## Concepts
 
@@ -158,9 +188,9 @@ Some configuration strings are templates. Each one is evaluated against a contex
 
 | Form | Value |
 |---|---|
-| `%{name}` | A fact, or a target field in target-scoped settings (`targets.export`, `targets.branches`, `ops.health`). |
+| `%{name}` | A fact. In target-scoped settings, a target field instead: `targets.export`, `targets.sessionName`, `secrets.kms.region`, `secrets.kms.role` and `ops.health.url`. |
 | `%{env:NAME}` | An environment variable. It is an error if the variable is unset. |
-| `%{time:LAYOUT}` | Build time in UTC, formatted with a Go time layout. |
+| `%{time:LAYOUT}` | Build time in UTC, formatted with a Go time layout. `SOURCE_DATE_EPOCH` fixes the build time. |
 | `%{match:N}` | Capture group N of a branch rule's `match`. |
 | `%{os}`, `%{arch}` | Platform, in plugin sources only. |
 
@@ -195,7 +225,7 @@ The data format is compatible with Hiera 3 YAML data and hiera-eyaml encrypted v
 
 ### Strategy
 
-The first rule in `lookup.rules` whose `match` regex matches the key decides the strategy; with no match, `lookup.default` applies (default `first`). Unknown strategies are a configuration error. Lookups made from interpolation functions always use `first`.
+The first rule in `lookup.rules` whose `match` regex matches the key decides the strategy; with no match, `lookup.default` applies (default `first`). Unknown strategies are a configuration error. Lookups made from interpolation functions always use `first`. `lookup --strategy` overrides the strategy for one run.
 
 **first.** Levels are searched from most to least specific. The first file whose top-level mapping contains the key supplies the value. An explicit `null` counts as found, so it shadows less specific levels. A key that no level contains is *not found*, which is different from `null`.
 
@@ -214,6 +244,8 @@ The first rule in `lookup.rules` whose `match` regex matches the key decides the
 
 The self-merge in rule 2 removes duplicate list elements under keys that only the more specific side has. Lists that only the less specific side has keep their duplicates.
 
+**shallowOverlay.** A `deep` rule can set `shallowOverlay: true`. The levels are then also merged shallowly: for each top-level key of the value, the most specific level that has it wins. The deep result is folded into that shallow result with `merge(src = shallow, dst = deep)`. This is the result Hiera 3 returns when an encrypted backend and a plain backend read the same files (see [D4](DECISIONS.md#d4-hiera-3-data-model-implemented-natively)), except that hilo decrypts every value.
+
 ### Decryption and interpolation
 
 As in Hiera, each level's value is decrypted, then interpolated, then merged.
@@ -221,8 +253,7 @@ As in Hiera, each level's value is decrypted, then interpolated, then merged.
 **Decryption.** In every string, each `ENC[SCHEME,payload]` token (regex `ENC\[(\w+,)?([a-zA-Z0-9+/ =\n]+?)\]`) is replaced by its plaintext:
 - Whitespace inside the payload is removed, which allows YAML folded blocks.
 - A token without a scheme uses `secrets.default`.
-- One trailing line break is removed from the plaintext.
-- A string can hold several tokens and surrounding text.
+- A string can hold several tokens and surrounding text. After every token in it is replaced, one trailing line break is removed from the whole string.
 - Each token is decrypted only when a lookup reaches it, and at most once per run.
 
 **Interpolation.** It applies to strings and map keys. The pattern is `%\{([^}]*)\}`, with these forms:
@@ -274,7 +305,7 @@ A name that resolves to nothing becomes `""` with a warning. `--missing=error` t
 
 **Substitution.** Each `%{name}` in chart files and shared templates is replaced by the string form of its value, in one pass. Inserted text is not scanned again and is used verbatim. If the value is a map or a list, that is an error.
 
-**Values.** The render values are `{valuesKey: facts ∪ overrides ∪ resolved names}`, merged with any `--values FILE`.
+**Values.** The render values are `{valuesKey: facts ∪ overrides ∪ resolved names}`, with `render.valuesKey` defaulting to `values`. Each `--values FILE` is merged over them as Helm 3 merged user values: user values win, maps merge, a user `null` removes the key, and `null`s in the computed values are kept.
 
 ### Render and chart
 
@@ -291,9 +322,11 @@ The chart is built in memory:
   | `appVersion` | the `version` fact; if that is empty, the chart version |
 
   `version` must be accepted by the Helm SDK.
-- **Templates.** Two files: one concatenating the substituted shared templates, one concatenating the substituted chart files. Each piece is prefixed with `---\n` unless its first line already starts with `---`, and followed by a newline.
-- **Render.** The Helm SDK renders the chart with release name `render.releaseName` (default: the release name) and the target namespace. Documents that contain only comments and whitespace are dropped. Then `post-render` hooks run.
-- **Result.** The rendered manifests replace both template files in a single file. The chart passes the SDK's lint. Lint failure is an error.
+- **Templates.** Two files: `chart.sharedFile` (default `hilo-shared.yaml`) concatenates the substituted shared templates, and `chart.outputFile` (default `hilo-output.yaml`) concatenates the substituted chart files. Each piece is prefixed with `---\n` unless its first line already starts with `---`, and followed by a newline.
+- **Render.** The Helm SDK renders the chart with release name `render.releaseName` (default: the release name) and the target namespace. Trailing whitespace is trimmed from each manifest. Documents that contain only comments and whitespace are dropped. Then `post-render` hooks run.
+- **Result.** The rendered manifests replace both template files, in `chart.outputFile`. The chart passes the SDK's lint. Lint failure is an error.
+
+hilo keeps three Helm 3 rendering behaviors that chart sources depend on: the value merge and the whitespace trimming above, and nested `.Chart` fields reaching templates as plain dictionaries, which Sprig's dict functions accept.
 
 The packaged chart holds pre-rendered manifests, which Helm renders again at install (see [D9](DECISIONS.md#d9-the-packaged-chart-holds-pre-rendered-manifests)). Any `{{` left in the rendered output is therefore evaluated again at install.
 
@@ -302,10 +335,11 @@ The packaged chart holds pre-rendered manifests, which Helm renders again at ins
 ## Deploy
 
 ```
-hilo deploy -a APP[,APP…] (--target T | --targets T1,T2 | --group G | -n NS[,NS…])
+hilo deploy (-a APP[,APP…] | --all-releases)
+            (--target T | --targets T1,T2 | --group G | -n NS[,NS…])
             [--image REF] [--app-version V] [-x k=v] [--values F]
-            [--concurrency N] [--skip-unchanged] [--all-releases]
-            [--dry-run[=client|server]] [--yes]
+            [--concurrency N] [--skip-unchanged]
+            [--dry-run[=client|server]] [--yes] [-o text|json|yaml]
 ```
 
 ### Release options
@@ -323,7 +357,7 @@ Every Helm option is set explicitly, so behavior doesn't depend on SDK zero valu
 | `createNamespace` | `false` | Same default as Helm. |
 | `apply` | `auto` | `auto` (Helm 4: server-side for installs; upgrades keep the release's current method), `server` or `client`. |
 
-Releases are labeled `hilo.app`, `hilo.chart` and `hilo.environment` in Helm's release storage.
+Releases are labeled `hilo.app`, `hilo.chart` and `hilo.environment` in Helm's release storage. hilo applies release content with the field manager `helm`, the Helm CLI's, so `helm upgrade` and `helm rollback` can take over hilo's releases without field conflicts (see [D19](DECISIONS.md#d19-field-managers-helm-for-releases-hilo-for-day-2-changes)).
 
 ### Image
 
@@ -339,19 +373,42 @@ A deploy expands into units:
 - with `--all-releases`, every release found in each namespace. A release's app and chart come from its `hilo.*` labels, falling back to the release name.
 
 Each unit runs these steps:
-1. Build the chart.
-2. With `--skip-unchanged`, skip the unit when the deployed release's `appVersion` equals the new one. A missing release is deployed.
-3. Run `pre-deploy` hooks; a non-zero exit fails the unit.
-4. Install or upgrade.
-5. Run `post-deploy` hooks; a failure is logged but doesn't change the unit's result.
+
+```mermaid
+sequenceDiagram
+  participant U as Unit
+  participant B as Build (project, chart)
+  participant H as Hook plugins
+  participant K as Kubernetes API
+  U->>U: Refuse a protected target without --yes
+  U->>K: Connect: target context, EKS token, or current kubeconfig
+  U->>K: Read the running image (deploy.image)
+  U->>B: Resolve facts, look up and decrypt values, render, lint
+  B->>H: post-render: manifests in, manifests out
+  U->>K: Read the last release (skip-unchanged, apply method)
+  U->>K: Check for day-2 changes (server-side upgrades only)
+  U->>H: pre-deploy event
+  U->>K: Install or upgrade with the Helm SDK, then wait
+  U->>H: post-deploy event, with the result
+```
+
+- A protected target needs `--yes`. Dry runs don't.
+- Cluster access comes from the target (see [Targets and credentials](#targets-and-credentials)).
+- The image is chosen as described in [Image](#image), unless an override already sets it.
+- The chart is built with the target's secrets placement, and must pass the SDK's lint.
+- With `--skip-unchanged`, the unit is skipped when the release's last revision is deployed and its `appVersion` equals the new one. A missing release, or one whose last revision failed or is pending, is deployed.
+- When the upgrade would apply server-side, the unit fails if the release's HPAs or Services carry `ops scale` or `ops maintenance` changes (see [D20](DECISIONS.md#d20-refuse-server-side-upgrades-over-day-2-changes)).
+- A `pre-deploy` hook that exits non-zero fails the unit.
+- The release is installed or upgraded with the options in [Release options](#release-options).
+- A failing `post-deploy` hook is logged but doesn't change the unit's result.
 
 Fan-out rules:
 - Up to `--concurrency` units run at once (default 1).
 - After the first failure, no new units start. Units already running finish.
-- Each unit's output is buffered and printed as one block when the unit ends.
-- A summary lists every unit as deployed, unchanged, failed or not started.
+- Each unit's output is buffered and printed on stderr as one block, headed `APP → TARGET/NAMESPACE` (`APP → NAMESPACE` without a target), when the unit ends.
+- A summary on stderr lists every unit as deployed, unchanged, dry-run, failed or not started. With `-o json` or `-o yaml`, the results go to stdout instead.
 
-A unit on a protected target needs `--yes`. `--dry-run` renders and asks Helm for a dry run (`client` by default) without changing anything.
+`--dry-run` renders and asks Helm for a dry run (`client` by default) without changing anything.
 
 ## Targets and credentials
 
@@ -370,14 +427,14 @@ A target is protected when any field listed in `targets.protect` matches one of 
 
 | Command | Output |
 |---|---|
-| `target list`, `target show T` | Targets, as text or JSON. |
+| `target list`, `target show T` | Targets, as text, JSON or YAML. |
 | `target env T` | `export NAME=value` lines from `targets.export`, or every field in upper snake case. Values use POSIX shell quoting. |
-| `target from-branch [BRANCH]` | Target names from the first matching rule in `targets.branches`. The default branch is the current git branch. |
+| `target from-branch [BRANCH]` | Target names from the first matching rule in `targets.branches`; nothing when no rule matches. A rule names a `group` or a list of `targets`. A target it names that doesn't exist is an error. The default branch is the current git branch; `targets.lowercaseBranch` lowercases it before matching. |
 | `target credentials T` | AWS `credential_process` JSON after assuming the target's `role`. |
 | `target token T` | A `client.authentication.k8s.io/v1` ExecCredential holding an EKS token for the target's cluster. |
-| `target kubeconfig T…` | Kubeconfig entries whose users run `hilo target token T`. `--merge` writes them into the active kubeconfig file. |
+| `target kubeconfig T…` | Kubeconfig entries whose users run `hilo target token T`. The context is named `T`; its cluster and user are named `hilo-T`. `--merge` writes them into the active kubeconfig file. |
 
-Kubernetes access is built in memory, from the target (EKS endpoint and CA from `eks:DescribeCluster`, token signed with the role's credentials) or from the kubeconfig context. Base AWS credentials come from the SDK's default chain. In CI that includes web identity (OIDC), so hilo needs no CI-specific code.
+Kubernetes access is built in memory, from the target (EKS endpoint and CA from `eks:DescribeCluster`, token signed with the role's credentials) or from the kubeconfig context. Base AWS credentials come from the SDK's default chain. In CI that includes web identity (OIDC), so hilo needs no CI-specific code. Assumed-role sessions are named by `targets.sessionName` (default `hilo-%{name}`).
 
 ## Secrets
 
@@ -394,24 +451,28 @@ type Scheme interface {
 `KMS` is built in:
 - It decrypts the base64 payload with `kms:Decrypt` in `secrets.kms.region`, falling back to the SDK's region.
 - It encrypts with `kms:Encrypt` using `secrets.kms.key` or `--key`.
+- It assumes `secrets.kms.role` (or `--role`) first, when set.
+- When a command runs against a target, `secrets.kms.region` and `secrets.kms.role` are expanded with the target's fields, so each target can decrypt with its own account's key. `secrets … --target T` selects a target the same way.
 
 Other schemes come from `secrets` plugins (see [Plugins](#plugins)).
 
 | Command | Behavior |
 |---|---|
-| `secrets encrypt` | Reads plaintext from stdin, never from arguments, and prints `ENC[SCHEME,…]`. |
+| `secrets encrypt` | Reads plaintext from stdin, never from arguments, and prints `ENC[SCHEME,…]`. `--wrap N` splits the token into lines of N characters for a YAML folded block, indenting continuation lines by `--indent` spaces; `ENC[SCHEME,` stays on the first line. |
 | `secrets decrypt` | Reads a token from stdin and prints its plaintext. `--file F` prints F with every token decrypted. |
-| `secrets rotate PATH…` | Re-encrypts every token with the current key. Only the token's bytes change, so formatting and comments are kept. |
-| `secrets verify PATH…` | Checks that every token decrypts and reports `file:line` failures. Never prints plaintext. |
+| `secrets rotate [PATH…]` | Re-encrypts every token with the current key. Only the token's bytes change, so formatting and comments are kept. `--dry-run` decrypts and encrypts without writing. |
+| `secrets verify [PATH…]` | Checks that every token decrypts and reports `file:line` failures. Never prints plaintext. `--offline` checks only syntax and schemes. |
+
+`rotate` and `verify` default to `paths.data`. Every `secrets` command takes `--target`, `--role` and `--key` to select the KMS placement.
 
 ## Lint
 
-`hilo lint [PATH…] [--rules r1,r2]` reports `file:line: rule: message`, as text or JSON. Rules are enabled in `lint.rules`.
+`hilo lint [PATH…] [--rules r1,r2]` reports `file:line: rule: message`, as text, JSON or YAML. Rules are enabled in `lint.rules` (default `yaml`). Paths default to `lint.paths`, then `paths.data`. Files under the working directory are shown relative to it.
 
 | Rule | Checks |
 |---|---|
 | `yaml` | Every YAML file parses as YAML 1.2, the top level is a mapping, and there are no duplicate keys. |
-| `yaml11` | Unquoted scalars that YAML 1.1 reads differently: `yes/no/on/off/y/n` in any case, numbers with a leading `0`, sexagesimal numbers, and `_` inside numbers. |
+| `yaml11` | Unquoted scalars that YAML 1.1 reads differently from YAML 1.2: `yes/no/on/off/y/n` in any case; numbers with a leading `0` (octal) or with a `8` or `9` after it (text); `0o` octals and exponents without a decimal point (text in 1.1); sexagesimal numbers; numbers with `_` or `,` inside. |
 | `fqdn` | In-cluster service names (`name.svc`) are followed by `.<lint.fqdn.clusterDomain>` (default `cluster.local`). |
 | `secrets` | Every token parses and names a known scheme. Without `--offline`, every token also decrypts. |
 | `placeholders` | For the given apps and targets, every placeholder resolves. |
@@ -420,20 +481,24 @@ Other schemes come from `secrets` plugins (see [Plugins](#plugins)).
 
 | Command | Behavior |
 |---|---|
-| `env -a APP …` | Renders the app and prints its ConfigMap `data` in document order. The format is `dotenv`, `export` or `json`. When the app renders several ConfigMaps, `--configmap` or `env.configmap` picks one. |
-| `assets inject --dir D --map F [--env-file E]` | Replaces literal strings in every file under D with values from E or the environment, in map order and inserted verbatim. |
-| `lookup KEY… [--trace]` | Prints values. `--trace` lists every level checked and what it contributed, on stderr with redaction. |
+| `env -a APP …` | Renders the app and prints its ConfigMap `data` in document order. The format is `dotenv` (default), `export` or `json`. When the app renders several ConfigMaps, `--configmap` or `env.configmap` picks one. |
+| `assets inject --dir D --map F [--env-file E]` | Replaces literal strings in every file under D with values from E or the environment, in map order and inserted verbatim. A variable the map names that is set nowhere is an error, before any file changes. Files are rewritten atomically and never outside D. `--dry-run` reports what would change. |
+| `lookup KEY… [--trace]` | Prints values. With several keys, each value follows its `key:` line, indented. `--trace` lists every level checked and what it contributed, on stderr with redaction. |
 | `subst [FILE]` | Substitutes placeholders in FILE or stdin. |
-| `ops restart` | Rollout-restarts Deployments in the namespace, filtered by `--selector` or `ops.groups`. |
-| `ops health [URL…]` | Sends a GET to each URL, or to the URLs built from `ops.health`, and reports which are up and which are down. |
-| `ops rollback-stuck` | Rolls releases stuck in `pending-*` back to their last deployed revision. |
-| `ops drain NODE…` | Cordons each node, then evicts its pods through the Eviction API. DaemonSet pods are left alone and emptyDir data is discarded. |
-| `ops scale GROUP --max-replicas N \| --restore` | Sets the HPA `maxReplicas` of a group. The previous value is saved in an annotation and restored from it. |
-| `ops delete GROUP` / `ops restore GROUP` | Deletes the group's workloads; restore redeploys their releases. |
-| `ops maintenance on\|off SERVICE` | Points a Service at `ops.maintenance.selector`. The previous selector is saved in an annotation and restored from it. |
-| `ops apply-configmap -a APP` | Renders the app and applies only its ConfigMap(s). `--restart` restarts the app's Deployments afterwards. |
+| `ops restart [DEPLOYMENT…]` | Rollout-restarts Deployments in the namespace, filtered by `--selector` or `--group`. |
+| `ops health [URL…]` | Sends a GET to each URL and reports 2xx answers as up, anything else as down. Without URLs, it checks one URL per release in the namespace: `ops.health.url` expanded with `%{release}`, `%{host}` (from `ops.health.hosts`, default the release name), `%{namespace}` and the target's fields. Releases matching `ops.health.exclude` are skipped. |
+| `ops rollback-stuck [RELEASE…]` | Rolls releases stuck in `pending-*` back to their last deployed revision. The stuck revision stays in history. |
+| `ops drain NODE…` | Cordons each node, then evicts its pods through the Eviction API, retrying refusals from PodDisruptionBudgets until `--timeout`. DaemonSet pods are left alone and emptyDir data is discarded. A pod without a controller stops the drain unless `--force` is given. |
+| `ops scale GROUP --max-replicas N \| --to-min \| --restore` | Sets the `maxReplicas` of the group's HPAs, or sets it to each HPA's `minReplicas`. The previous value is saved in the annotation `hilo/previous-max-replicas`, and an HPA that already has it is refused until restored. `--restore` puts the value back and removes the annotation. |
+| `ops delete GROUP` / `ops restore GROUP` | Deletes the group's workloads. `restore` re-creates the missing ones from their releases' deployed manifests, owned by the release as if Helm had applied them. |
+| `ops maintenance on\|off SERVICE` | Points a Service at `ops.maintenance.selector`. The previous selector is saved in the annotation `hilo/previous-selector`, and `off` restores it. `on` refuses a Service that is already in maintenance. |
+| `ops apply-configmap -a APP[,APP…]` | Renders each app and applies only its ConfigMaps, owned by the release. `--restart` restarts the app's Deployments afterwards. |
 
 A group (`ops.groups`) is a set of workload kinds plus name `match` and `exclude` regexes. Ops commands that change a protected target need `--yes`.
+
+Ops commands take a target, or `--kubeconfig`, `--kube-context` and `-n`. `--dry-run` sends every change as a server-side dry run, and the output marks each result as a dry run.
+
+Changes that only override a release for a while (restart, scale, maintenance, drain) are applied with the field manager `hilo`. Changes that restore release content (restore, apply-configmap) are applied with the field manager `helm`, the same way the release was last applied: a server-side apply for releases applied server-side, a create or update otherwise. A later deploy then owns them without conflicts (see [D19](DECISIONS.md#d19-field-managers-helm-for-releases-hilo-for-day-2-changes)).
 
 ## Plugins
 
@@ -443,7 +508,21 @@ Plugins are external executables (see [D13](DECISIONS.md#d13-subprocess-plugins)
 |---|---|---|
 | `command` | `hilo NAME args…` | hilo runs the executable with the arguments, the plugin environment and the terminal. Its exit code is hilo's exit code. Names can't shadow built-in commands. |
 | `secrets` | Long-lived process per run | JSON Lines over stdin/stdout (see below). It provides the schemes listed in its manifest. |
-| `hook` | Once per event | `post-render`: manifests on stdin, manifests on stdout. `pre-deploy` and `post-deploy`: an event object on stdin. |
+| `hook` | `exec EVENT`, once per event | `post-render`: manifests on stdin, manifests on stdout. `pre-deploy` and `post-deploy`: an event object on stdin. |
+
+```mermaid
+flowchart LR
+  subgraph hilo["hilo process"]
+    cli["Command line"]
+    reg["Secrets registry"]
+    pipe["Render and deploy"]
+  end
+  cli -- "hilo NAME args…<br/>terminal passed through" --> cmdp["command plugin"]
+  reg <-- "JSON Lines over stdin/stdout<br/>one process per run" --> secp["secrets plugin"]
+  pipe -- "exec post-render: manifests<br/>exec pre-deploy, post-deploy: event" --> hookp["hook plugin"]
+```
+
+Every plugin runs as a child process with an allowlisted environment (below). A crash or hang in a plugin fails the step that called it, never hilo itself.
 
 **Manifest.** Each plugin has a `hilo-plugin.yaml`:
 
@@ -458,6 +537,11 @@ exec: bin/hilo-pkcs7
 env: [PKCS7_KEY_DIR]
 ```
 
+- `name` must equal the name the project declares.
+- `description` is optional.
+- `schemes` is for `secrets` plugins only. `events` is for `hook` plugins only and lists `post-render`, `pre-deploy` and `post-deploy`.
+- A manifest that fails these rules is a configuration error.
+
 **Declaration and install.**
 - A project lists its plugins in `hilo.yaml`, either as `source` + `sha256` (per platform) or as `path` inside the config repo.
 - `hilo plugin install` downloads each one, checks its sha256 before extracting, and extracts it under `$XDG_DATA_HOME/hilo/plugins/<name>/<sha256>/`.
@@ -466,14 +550,14 @@ env: [PKCS7_KEY_DIR]
 
 **Environment.** A plugin gets only these variables:
 - `PATH`, `HOME`, `LANG`, `LC_*`, `TZ`, `TMPDIR`, `TERM` and `NO_COLOR`;
-- the variables its manifest lists in `env`;
+- the variables its manifest lists in `env`; an entry ending in `*` passes every variable with that prefix;
 - the following, set by hilo:
   - `HILO_BIN`: path of the running hilo, so a plugin can call `$HILO_BIN lookup …`;
   - `HILO_CONFIG`;
   - `HILO_ROOT`;
   - `HILO_PROTOCOL`;
   - `HILO_LOG_LEVEL`;
-  - `HILO_TARGET`: the selected target, as JSON.
+  - `HILO_TARGET`: the selected target, as JSON, for hooks that run for a target.
 
 **Secrets protocol, version 1.** One JSON object per line, UTF-8.
 
@@ -488,7 +572,7 @@ plugin → {"id":"2","error":{"code":"denied","message":"…"}}
 - Responses may arrive in any order; `id` matches each one to its request.
 - Each request times out after 30s.
 - hilo closes stdin to end the session and kills the process after a grace period.
-- The plugin's stderr is logged at debug level, after redaction.
+- The plugin's stderr is logged at debug level, after redaction. A hook's stderr, and the stdout of `pre-deploy` and `post-deploy` hooks, is logged at info level.
 - A protocol version mismatch is an error that names both versions.
 
 **Hook events.** `pre-deploy` receives:
@@ -496,7 +580,7 @@ plugin → {"id":"2","error":{"code":"denied","message":"…"}}
 ```json
 {"protocol":1,"event":"pre-deploy","dryRun":false,
  "release":{"name":"api","namespace":"stg-blue","chart":"api-staging","version":"…","appVersion":"…"},
- "target":{"name":"stg-blue","environment":"staging"}}
+ "target":{"name":"stg-blue","environment":"staging","namespace":"stg-blue"}}
 ```
 
 `post-deploy` receives the same object plus `status` and `error`.
@@ -505,8 +589,8 @@ plugin → {"id":"2","error":{"code":"denied","message":"…"}}
 
 ## CLI contract
 
-- **Output streams.** stdout carries only the command's result (manifests, values, JSON). Logs, progress and warnings go to stderr.
-- **Global flags.** `--config`, `-o text|json|yaml` (on data commands), `--log-level`, `--log-format text|json`, `--no-color`.
+- **Output streams.** stdout carries only the command's result (manifests, values, JSON). Logs, progress and warnings go to stderr. Messages from the Kubernetes client libraries are logged at debug level.
+- **Global flags.** `--config`, `-o text|json|yaml` (on data commands), `--log-level`, `--log-format text|json`, `--no-color`. YAML output has the same keys as JSON output.
 - **Exit codes.**
 
   | Code | Meaning |
@@ -528,52 +612,141 @@ plugin → {"id":"2","error":{"code":"denied","message":"…"}}
 - Changes to protected targets require `--yes`.
 - hilo sends no telemetry.
 
-## Code layout
+## Code organization
 
+### Repository layout
+
+| Path | Contents |
+|---|---|
+| `cmd/hilo/` | `main`: runs the root command and exits with its code. |
+| `internal/` | hilo's code, in the packages described below. Other modules can't import it. |
+| `pkg/pluginsdk/` | The only public Go API: protocol types and helpers for plugins written in Go. |
+| `schema/` | `hilo.schema.json`, generated from `internal/config` by `make schema`. |
+| `examples/basic/` | A complete example project. The getting started guide uses it, and tests run it. |
+| `docs/` | This reference, the decision records and the getting started guide. |
+| `test/` | Test suites that run the built binary or check the code as a whole (see [Testing](#testing)). |
+| `.github/` | CI and release workflows, and Dependabot. |
+
+### Package layers
+
+The packages under `internal/` form five layers. A package may import packages in its own layer or any lower one, never a higher one.
+
+```mermaid
+flowchart TB
+  main["cmd/hilo"] --> L4
+  subgraph L4["Commands"]
+    cli["cli"]
+  end
+  subgraph L3["Features"]
+    direction LR
+    deploy["deploy"] ~~~ ops["ops"] ~~~ target["target"] ~~~ plugin["plugin"]
+    lint["lint"] ~~~ assets["assets"] ~~~ envfile["envfile"]
+  end
+  subgraph L2["Build"]
+    direction LR
+    project["project"] ~~~ chart["chart"]
+  end
+  subgraph L1["Data"]
+    direction LR
+    hiera["hiera"] ~~~ facts["facts"] ~~~ subst["subst"] ~~~ secrets["secrets"]
+  end
+  subgraph L0["Foundation and adapters"]
+    direction LR
+    config["config"] ~~~ yamlx["yamlx"] ~~~ output["output"] ~~~ version["version"]
+    kube["kube"] ~~~ aws["cloud/aws"] ~~~ kms["secrets/kms"] ~~~ sdk["pkg/pluginsdk"]
+  end
+  L4 --> L3 --> L2 --> L1 --> L0
 ```
-cmd/hilo/                main: build the root command, exit with its code
-internal/cli/            cobra commands: flags and wiring only
-internal/config/         discovery, strict decoding, validation, config templates
-internal/facts/          built-in and derived facts
-internal/hiera/          hierarchy, file cache, strategies, deep merge, interpolation
-internal/secrets/        ENC tokens, scheme registry, encrypt/decrypt/rotate/verify
-internal/secrets/kms/    built-in KMS scheme
-internal/subst/          placeholder scanning and substitution
-internal/chart/          source collection, Chart.yaml, render, package (Helm SDK)
-internal/deploy/         units, fan-out scheduler, image selection, releases
-internal/target/         targets file, branch rules, exports, credentials
-internal/cloud/aws/      STS, KMS and EKS clients, EKS tokens
-internal/kube/           REST config from target or kubeconfig, clients
-internal/ops/            day-2 commands
-internal/envfile/        env output formats
-internal/assets/         asset injection
-internal/lint/           lint rules
-internal/plugin/         manifests, install, verification, processes, protocol
-internal/output/         stdout/stderr writers, JSON, redaction, grouped output
-internal/version/        build information
-pkg/pluginsdk/           public helpers for plugin authors
-schema/                  hilo.schema.json, generated from internal/config
-test/e2e/                testscript scenarios against the built binary
-test/integration/        deploy and ops against a kind cluster
-test/fixtures/           synthetic config repos
-examples/                a complete example config repo
+
+`hilo deploy` shows how the layers work together:
+1. `cli/deploy.go` parses flags and loads the project and its targets.
+2. It hands the units to `deploy.Runner`.
+3. For each unit, the runner gets cluster access from `target` and builds the chart with `project.Build`.
+4. `project` resolves facts and values with `facts`, `hiera` and `secrets`, and `chart` renders them with the Helm SDK.
+5. The runner installs the result with the Helm SDK and runs hooks through `plugin`.
+
+**Commands**
+
+| Package | Responsibility | Start at |
+|---|---|---|
+| `cli` | One file per command group. Parses flags, loads the project and targets, calls the packages below, writes results and maps errors to exit codes. | `root.go` (`App`, global flags, logging), then the command's file: `deploy.go`, `ops.go`, `target.go`, … |
+
+**Features**
+
+| Package | Responsibility | Start at |
+|---|---|---|
+| `deploy` | Expands units, runs them with bounded concurrency, picks images, installs or upgrades releases, checks for day-2 changes, prints the summary. | `run.go` (`Runner`), `release.go` (`UpgradeOrInstall`) |
+| `ops` | Day-2 operations against the Kubernetes API and Helm's release storage. | `ops.go` (`Ops`), `releases.go` (`Restore`, `RollbackStuck`, `Health`) |
+| `target` | The targets file, groups, branch rules and exports; AWS configuration, cluster access and EKS tokens for a target. | `target.go` (`Set`, `Target`), `access.go` (`Getter`, `Token`) |
+| `plugin` | Plugin manifests, install and verification, child processes, the secrets protocol client and hooks. | `plugin.go` (`Load`), `host.go` (`Host`), `run.go` (`Session`, `Hook`) |
+| `lint` | Lint rules over data files. | `lint.go` (`Files`) |
+| `assets` | `assets inject`: ordered literal replacement, confined to one directory. | `assets.go` |
+| `envfile` | ConfigMap data as dotenv, export or JSON. | `envfile.go` |
+
+**Build**
+
+| Package | Responsibility | Start at |
+|---|---|---|
+| `project` | A loaded project: the lookup engine and rules, secrets registries per target, and resolving and building one unit. | `project.go` (`Project`, `Resolve`, `Build`, `SecretsFor`) |
+| `chart` | Chart sources and `Chart.yaml`, substitution, rendering with the Helm SDK, Helm 3 compatibility, lint. | `build.go` (`Substitute`, `Built.Render`), `sources.go`, `compat.go`, `values.go` |
+
+**Data**
+
+| Package | Responsibility | Start at |
+|---|---|---|
+| `hiera` | The hierarchy: file cache, `first` and `deep` lookups, deep merge, interpolation functions, traces. | `engine.go` (`Engine`), `merge.go` (`DeepMerge`), `interpolate.go` |
+| `facts` | Built-in and derived facts, and the safe character set for fact values. | `facts.go` (`Resolve`) |
+| `subst` | Finds the names chart sources reference and substitutes `%{…}`. | `subst.go` (`Scanner`, `NewResolver`) |
+| `secrets` | `ENC[…]` tokens, the scheme registry, decrypt-once caching, redaction of plaintexts, rotate and verify. | `secrets.go` (`Registry`, `Scheme`), `files.go` |
+
+**Foundation and adapters**
+
+| Package | Responsibility | Start at |
+|---|---|---|
+| `config` | `hilo.yaml` types, discovery, strict decoding, validation, defaults, config templates and the JSON Schema. | `config.go`, `discover.go`, `template.go` (`Expand`), `schema.go` |
+| `yamlx` | YAML 1.2 decoding into ordered maps, duplicate-key and alias checks, errors with line numbers. | `yamlx.go`, `map.go` (`Map`) |
+| `output` | Output formats, exit codes, log handlers, redaction. | `format.go`, `exit.go`, `redact.go` |
+| `version` | Build information set at link time. | `version.go` |
+| `kube` | Kubernetes client configuration from a kubeconfig, or from an endpoint, CA and refreshing token. | `kube.go` (`FromKubeconfig`, `FromToken`) |
+| `cloud/aws` | AWS configuration, AssumeRole, EKS `DescribeCluster` and tokens, `credential_process` output. | `aws.go` |
+| `secrets/kms` | The built-in `KMS` scheme. | `kms.go` |
+| `pkg/pluginsdk` | Protocol and manifest types, and the request loop for Go plugins. | `protocol.go`, `serve.go` (`ServeSecrets`, `ReadEvent`) |
+
+### Rules
+
+- Imports point to the same or a lower layer. `test/arch` enforces this, and fails when a new package has no layer.
+- `config`, `yamlx`, `output`, `hiera`, `facts`, `subst` and `secrets` depend on no Helm, Kubernetes or AWS SDK; `test/arch` enforces this too. They are tested with in-memory data and fake schemes.
+- Cloud and Kubernetes access go through small interfaces declared where they are used, such as `target.Cloud` and `kms.API`, so tests use fakes.
+- `pkg/pluginsdk` is the only public API. Everything else can change between releases.
+
+## Testing
+
+| Suite | Location | What it checks | Run with |
+|---|---|---|---|
+| Unit and fuzz | Next to the code | Each package on its own. Interpolation, `ENC` token parsing and env file round trips are also fuzzed. | `make test` |
+| Hiera compatibility | `test/compat` | Lookup results equal those recorded from Hiera 3.12, hiera-eyaml 3.4 and deep_merge 1.2.2. The live mode compares random data trees with Ruby Hiera directly. | `make compat`, `make compat-live` |
+| End to end | `test/e2e` | Every command of the built binary, with its output and exit codes, using fake AWS endpoints and test plugins. | `make e2e` |
+| Getting started | `test/e2e` | The guide's examples print what the guide shows. | `make e2e` |
+| Architecture | `test/arch` | The package layering above. | `make test` |
+| Integration | `test/integration` | Deploy, ops and drain on a real kind cluster, and Helm 3 and Helm 4 CLIs working with hilo's releases. | `make integration` |
+
+`make test` runs every suite except integration and live compatibility. CI runs all of them except live compatibility.
+
+## Releases
+
+A `v*` tag starts the release workflow:
+
+```mermaid
+flowchart LR
+  tag["Tag v*"] --> tests["Run the tests"] --> gr["goreleaser"]
+  gr --> bins["Archives: linux/amd64,<br/>linux/arm64, darwin/arm64"]
+  gr --> img["Image: ghcr.io,<br/>linux/amd64 + arm64"]
+  gr --> sbom["SBOM per archive"]
+  bins --> sums["checksums.txt"] --> sig["cosign bundle<br/>checksums.txt.sigstore.json"]
+  img --> isig["cosign image signature"]
+  bins --> prov["Build provenance<br/>attestation"]
 ```
 
-Dependencies point one way: `cli` → feature packages (`chart`, `deploy`, `target`, `ops`, `lint`, …) → core (`config`, `facts`, `hiera`, `secrets`, `output`).
-- `hiera`, `facts` and `subst` import neither the Helm SDK nor any cloud SDK. They are tested with in-memory data and fake schemes.
-- Cloud and Kubernetes access go through interfaces declared where they are used.
-
-## Testing and releases
-
-**Tests**
-- Unit tests sit next to the code.
-- Lookup semantics have table tests whose expectations were recorded from the reference implementation. The recorder is not part of the build.
-- Interpolation and ENC token parsing are fuzz-tested.
-- `test/e2e` drives the binary with testscript.
-- `test/integration` deploys to a kind cluster in CI.
-
-**Releases**
-- Built with goreleaser as static binaries (`CGO_ENABLED=0`) for linux and darwin, on amd64 and arm64, plus a container image.
-- Checksums are signed keylessly with cosign.
-- Each release ships an SBOM and build provenance.
+- Binaries are static (`CGO_ENABLED=0`).
+- Signatures are keyless: they name the workflow that built the release (see [Getting started](GETTING-STARTED.md#1-install) to verify one).
 - `hilo version` prints the version, commit, build date, Go version, Helm SDK version and plugin protocol version.

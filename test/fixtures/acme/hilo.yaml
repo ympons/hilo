@@ -1,0 +1,77 @@
+apiVersion: hilo/v1
+
+paths:
+  data: data
+  charts: charts
+  templates: templates
+
+facts:
+  - name: region
+    value: "%{namespace}"
+    match: '^([a-z]+-[a-z]+-[0-9])'
+
+hierarchy:
+  - "env/%{environment}/%{namespace}/%{app}"
+  - "env/%{environment}/%{namespace}/_default"
+  - "env/%{environment}/_default"
+  - "app/%{app}"
+  - "_default"
+
+lookup:
+  rules:
+    - match: '^template::'
+      strategy: deep
+      mergeHashArrays: true
+
+secrets:
+  default: TEST
+
+chart:
+  name: "%{chart}-%{environment}"
+  version: "1.0.0"
+
+render:
+  valuesKey: config
+
+release:
+  wait: legacy
+  timeout: 3m
+  createNamespace: true
+
+env:
+  configmap: web-env
+
+targets:
+  file: targets.yaml
+  fields: {cluster: cluster_name}
+  protect: {environment: [production]}
+  groups:
+    staging: ["stg-*"]
+  branches:
+    - match: '^main$'
+      group: staging
+    - match: '^sandbox/([a-z]+)'
+      targets: ["sbx-%{match:1}"]
+  export:
+    ENVIRONMENT: "%{environment}"
+    NAMESPACE: "%{namespace}"
+    GREETING: "%{greeting}"
+
+lint:
+  rules: [yaml, yaml11, fqdn, secrets]
+
+ops:
+  groups:
+    workers:
+      kinds: [Deployment, HorizontalPodAutoscaler]
+      match: worker
+  maintenance:
+    selector: {app: maintenance}
+
+plugins:
+  - name: test-secrets
+    path: plugins/test-secrets
+  - name: test-hook
+    path: plugins/test-hook
+  - name: greet
+    path: plugins/greet

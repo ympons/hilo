@@ -1,0 +1,23 @@
+fixture acme
+cd acme
+
+exec hilo package -a web -t stg-blue -d out --app-version 2.3.4
+stdout 'out/web-staging-1.0.0.tgz$'
+exists out/web-staging-1.0.0.tgz
+
+# the chart must pass the SDK's lint: a non-semver version is refused
+cp ../badversion.yaml hilo.yaml
+exits 1 hilo package -a web -e staging -n stg-blue-1 -d out2
+stderr 'version'
+! exists out2/web-staging-not-semver.tgz
+
+-- badversion.yaml --
+apiVersion: hilo/v1
+paths: {data: data, charts: charts, templates: templates}
+hierarchy: ["app/%{app}", "_default"]
+secrets: {default: TEST}
+chart: {name: "%{chart}-%{environment}", version: "not-semver"}
+render: {valuesKey: config}
+plugins:
+  - name: test-secrets
+    path: plugins/test-secrets

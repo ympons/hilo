@@ -1,0 +1,5 @@
+replicas: 1
+log_level: info
+template::env:
+  LOG_LEVEL: "%{hiera('log_level')}"
+  REGION: "%{region}"

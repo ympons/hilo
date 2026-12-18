@@ -1,0 +1,21 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  labels: {{- include "example.labels" . | nindent 4 }}
+spec:
+  replicas: %{replicas}
+  selector:
+    matchLabels: {app: web}
+  template:
+    metadata:
+      labels: {app: web}
+    spec:
+      containers:
+        - name: web
+          image: "%{image}"
+          ports:
+            - name: http
+              containerPort: %{port}
+          envFrom:
+            - configMapRef: {name: web-env}

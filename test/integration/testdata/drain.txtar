@@ -1,0 +1,97 @@
+# ops drain cordons a node and evicts its pods through the Eviction API:
+# PodDisruptionBudgets are honored by retrying, DaemonSet pods are left
+# alone and bare pods need --force.
+
+exec kubectl delete namespace drain-1 --ignore-not-found --wait --timeout 120s
+fixture acme
+cd acme
+env HOOK_LOG=$WORK/hooks.log
+cp ../targets.yaml targets.yaml
+capture W1 kubectl get nodes -l '!node-role.kubernetes.io/control-plane' -o 'jsonpath={.items[0].metadata.name}'
+capture W2 kubectl get nodes -l '!node-role.kubernetes.io/control-plane' -o 'jsonpath={.items[1].metadata.name}'
+exec kubectl uncordon $W1 $W2
+
+# both web pods on W1, guarded by a budget of one disruption
+exec kubectl cordon $W2
+exec hilo deploy -a web -t drain -x image=$IMAGE -x replicas=2
+stderr 'web → drain/drain-1\s+deployed'
+exec kubectl uncordon $W2
+exec kubectl -n drain-1 get pods -l app=web -o 'jsonpath={range .items[*]}{.spec.nodeName}{"\n"}{end}'
+stdout -count=2 ^$W1$
+exec kubectl -n drain-1 apply -f ../pdb.yaml
+envsubst ../bare.yaml bare.yaml
+exec kubectl -n drain-1 apply -f bare.yaml
+exec kubectl -n drain-1 wait --for=condition=Ready pod/bare --timeout 90s
+
+# a dry run cordons and evicts nothing
+exec hilo ops drain $W1 --dry-run --force
+stdout '^Node/'$W1'\s+drain \(dry run\)\s+\d+ pods evicted$'
+exec kubectl get node $W1 -o 'jsonpath={.spec.unschedulable}'
+! stdout true
+exec kubectl -n drain-1 get pod bare
+
+# a bare pod stops the drain; the node stays cordoned, as with kubectl
+! exec hilo ops drain $W1 --timeout 30s
+stdout '^Node/'$W1'\s+drain\s+error: pods without a controller would not come back: \[drain-1/bare\]; pass --force to evict them$'
+exec kubectl get node $W1 -o 'jsonpath={.spec.unschedulable}'
+stdout '^true$'
+
+# with --force everything but DaemonSet pods leaves; the budget makes the
+# second web eviction wait for the first replacement
+exec hilo ops drain $W1 --force --timeout 3m
+stdout '^Node/'$W1'\s+drain\s+\d+ pods evicted$'
+! exec kubectl -n drain-1 get pod bare
+exec kubectl -n drain-1 rollout status deployment web --timeout 90s
+exec kubectl -n drain-1 get pods -l app=web -o 'jsonpath={range .items[*]}{.spec.nodeName}{"\n"}{end}'
+stdout -count=2 ^$W2$
+exec kubectl get pods -A --field-selector spec.nodeName=$W1 -o 'jsonpath={range .items[*]}{.metadata.ownerReferences[0].kind}{"\n"}{end}'
+! stdout ReplicaSet
+stdout DaemonSet
+exec kubectl uncordon $W1
+
+# a budget that allows no disruption fails the drain at its deadline
+exec kubectl -n drain-1 delete pdb web
+exec kubectl -n drain-1 apply -f ../pdb-strict.yaml
+! exec hilo ops drain $W2 --timeout 10s
+stdout '^Node/'$W2'\s+drain\s+error: drain-1/web-\S+: eviction still refused at the deadline: .*; drain-1/web-\S+: eviction still refused at the deadline: '
+! stderr 'request.go'
+exec kubectl -n drain-1 get pods -l app=web -o 'jsonpath={range .items[*]}{.spec.nodeName}{"\n"}{end}'
+stdout -count=2 ^$W2$
+exec kubectl uncordon $W2
+exec kubectl -n drain-1 delete pdb web-strict
+
+-- targets.yaml --
+targets:
+  - name: drain
+    environment: staging
+    namespace: drain-1
+-- pdb.yaml --
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: web
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels: {app: web}
+-- pdb-strict.yaml --
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: web-strict
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels: {app: web}
+-- bare.yaml --
+apiVersion: v1
+kind: Pod
+metadata:
+  name: bare
+spec:
+  nodeName: ${W1}
+  terminationGracePeriodSeconds: 1
+  containers:
+    - name: bare
+      image: ${IMAGE}
+      command: ["sh", "-c", "trap 'exit 0' TERM; while true; do sleep 1; done"]

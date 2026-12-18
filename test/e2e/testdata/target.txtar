@@ -1,0 +1,93 @@
+fixture acme
+cd acme
+
+exec hilo target list
+cmp stdout ../want/list.txt
+
+exec hilo target list -o json
+stdout '"name": "stg-blue"'
+
+exec hilo target show prod
+stdout '^cluster_name: acme-prod$'
+
+exec hilo target show stg-blue -n other-ns -o json
+stdout '"namespace": "other-ns"'
+
+# export lines use POSIX quoting only where needed
+exec hilo target env stg-blue
+cmp stdout ../want/env.txt
+
+# branch rules: group, captured target, no match
+exec hilo target from-branch main
+cmp stdout ../want/main.txt
+exec hilo target from-branch sandbox/alice
+stdout '^sbx-alice$'
+exec hilo target from-branch feature/x
+! stdout .
+stderr 'no branch rule matches'
+exits 1 hilo target from-branch sandbox/bob
+stderr 'unknown target "sbx-bob"'
+
+# the current git branch is the default
+mkdir .git
+cp ../HEAD .git/HEAD
+exec hilo target from-branch
+stdout '^sbx-alice$'
+
+# credentials, tokens and kubeconfig through a fake AWS endpoint
+fakeaws
+exec hilo target credentials prod
+stdout '"AccessKeyId": "ASIAASSUMED"'
+stdout '"Version": 1'
+grep 'sts AssumeRole role=arn:aws:iam::000000000000:role/deploy session=hilo-prod creds=AKIABASE' $WORK/aws.log
+exits 2 hilo target credentials stg-blue
+stderr 'target stg-blue has no role'
+
+exec hilo target token prod
+stdout '"kind":"ExecCredential"'
+stdout '"token":"k8s-aws-v1\.'
+
+exec hilo target kubeconfig prod
+stdout 'server: https://acme-prod.k8s.example.com'
+stdout 'command: hilo'
+stdout '- token'
+stdout 'current-context: prod'
+! stdout 'ASIAASSUMED'
+
+# --merge writes into the active kubeconfig without changing the current context
+env KUBECONFIG=$WORK/kube/config
+mkdir $WORK/kube
+cp ../existing-kubeconfig $WORK/kube/config
+exec hilo target kubeconfig prod --merge
+grep 'current-context: existing' $WORK/kube/config
+grep 'name: prod' $WORK/kube/config
+grep 'name: existing' $WORK/kube/config
+
+-- HEAD --
+ref: refs/heads/sandbox/alice
+-- existing-kubeconfig --
+apiVersion: v1
+kind: Config
+clusters:
+- name: existing
+  cluster: {server: https://existing.example.com}
+users:
+- name: existing
+  user: {token: abc}
+contexts:
+- name: existing
+  context: {cluster: existing, user: existing}
+current-context: existing
+-- want/list.txt --
+NAME       ENVIRONMENT  NAMESPACE    REGION     PROTECTED
+stg-blue   staging      stg-blue-1   us-east-1  
+stg-green  staging      stg-green-1  us-east-1  
+sbx-alice  staging      sbx-alice-1  us-west-2  
+prod       production   prod-east-1  us-east-1  yes
+-- want/env.txt --
+export ENVIRONMENT=staging
+export NAMESPACE=stg-blue-1
+export GREETING='hello blue'
+-- want/main.txt --
+stg-blue
+stg-green

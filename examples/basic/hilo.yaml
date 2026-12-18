@@ -1,0 +1,75 @@
+# yaml-language-server: $schema=../../schema/hilo.schema.json
+apiVersion: hilo/v1
+
+paths:
+  data: data
+  charts: charts
+  templates: templates
+
+facts:
+  - name: region
+    value: "%{namespace}"
+    match: '^([a-z]+-[a-z]+-[0-9])'
+
+hierarchy:
+  - "env/%{environment}/%{namespace}/%{app}"
+  - "env/%{environment}/%{namespace}/_default"
+  - "env/%{environment}/_default"
+  - "app/%{app}"
+  - "_default"
+
+lookup:
+  rules:
+    - match: '^template::'
+      strategy: deep
+
+secrets:
+  default: KMS
+  kms:
+    key: alias/example-config
+    region: "%{region}"
+
+chart:
+  name: "%{chart}-%{environment}"
+  version: "1.0.0"
+
+render:
+  valuesKey: config
+
+release:
+  createNamespace: true
+
+deploy:
+  image:
+    key: image
+    deployment: "%{app}"
+    fallback: "registry.example.com/%{app}:latest"
+
+env:
+  configmap: web-env
+
+targets:
+  file: targets.yaml
+  fields: {cluster: cluster_name, role: role_arn}
+  protect: {environment: [production]}
+  groups:
+    staging: ["stg-*"]
+  branches:
+    - match: '^main$'
+      group: staging
+    - match: '^release/'
+      targets: [prod-us]
+  export:
+    ENVIRONMENT: "%{environment}"
+    NAMESPACE: "%{namespace}"
+
+lint:
+  rules: [yaml, yaml11, fqdn, secrets]
+
+ops:
+  groups:
+    web:
+      kinds: [Deployment]
+      match: '^web$'
+  maintenance:
+    selector: {app: maintenance}

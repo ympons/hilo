@@ -1,0 +1,22 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  labels: {app: web}
+spec:
+  replicas: %{replicas}
+  selector:
+    matchLabels: {app: web}
+  template:
+    metadata:
+      labels: {app: web}
+    spec:
+      containers:
+        - name: web
+          image: "%{image}"
+          command: ["sh", "-c", "trap 'exit 0' TERM; while true; do sleep 1; done"]
+          ports:
+{{- range $name, $port := index .Values.config "template::ports" }}
+            - name: {{ $name }}
+              containerPort: {{ $port }}
+{{- end }}

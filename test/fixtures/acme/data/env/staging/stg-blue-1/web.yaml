@@ -1,0 +1,8 @@
+replicas: 2
+db::password: ENC[TEST,aGlsby10ZXN0OmJsdWUtcGFzc3dvcmQ=]
+template::env:
+  GREETING: blue
+  TOKEN: ENC[TEST,aGlsby10ZXN0OmJsdWUtdG9rZW4=]
+template::ports:
+  http: 9090
+  metrics: 9100

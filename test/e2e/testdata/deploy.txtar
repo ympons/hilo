@@ -1,0 +1,59 @@
+# deploy checks its arguments before touching a cluster
+fixture acme
+cd acme
+env HOOK_LOG=$WORK/hooks.log
+
+exits 2 hilo deploy -t stg-blue
+stderr 'pass --app or --all-releases'
+exits 2 hilo deploy -a web --all-releases -t stg-blue
+stderr '--app and --all-releases are mutually exclusive'
+exits 2 hilo deploy -a web -t stg-blue --dry-run=everything
+stderr '--dry-run must be client or server'
+exits 2 hilo deploy -a web -t stg-blue -o xml
+stderr 'unknown output format "xml"'
+exits 2 hilo deploy -a web
+stderr 'pass --target, --targets, --group or --namespace'
+exits 2 hilo deploy -a web -t nowhere
+stderr 'unknown target "nowhere"'
+exits 2 hilo deploy -a web --group nogroup
+stderr 'nogroup'
+exits 2 hilo deploy -a web -t stg-blue extra
+stderr 'unknown command "extra"|accepts 0 arg'
+
+# a protected target is refused per unit, before any cluster or cloud access
+fakeaws
+exits 1 hilo deploy -a web -t prod
+stderr 'prod-east-1\s+failed\s+target prod is protected; pass --yes to deploy to it'
+! exists $WORK/aws.log
+
+# an unreachable cluster fails each unit; several failures exit 3
+env KUBECONFIG=$WORK/kubeconfig
+exits 1 hilo deploy -a web -t stg-blue
+stderr 'web → stg-blue/stg-blue-1\s+failed'
+stderr 'connection refused|no such host|dial tcp'
+exits 3 hilo deploy -a web,worker -t stg-blue --concurrency 2
+stderr 'error: 2 of 2 units failed or did not start'
+exits 1 hilo deploy -a web -t stg-blue -o json
+stdout '"status": "failed"'
+stdout '"unit": "web → stg-blue/stg-blue-1"'
+exits 1 hilo deploy -a web -t stg-blue -o yaml
+stdout '^- unit: web → stg-blue/stg-blue-1$'
+stdout '^  appVersion: 1.0.0$'
+stdout '^  status: failed$'
+
+# no hook ran for deploys that never reached the cluster
+! exists $WORK/hooks.log
+
+-- kubeconfig --
+apiVersion: v1
+kind: Config
+clusters:
+  - name: nowhere
+    cluster: {server: "https://127.0.0.1:1"}
+users:
+  - name: nobody
+    user: {token: "x"}
+contexts:
+  - name: nowhere
+    context: {cluster: nowhere, user: nobody}
+current-context: nowhere

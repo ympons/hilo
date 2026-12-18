@@ -1,0 +1,103 @@
+fixture acme
+cd acme
+
+exec hilo plugin list
+stdout 'test-secrets +secrets +1\.0\.0 +installed'
+stdout 'greet +command +1\.0\.0 +installed'
+
+# command plugins: arguments, exit code and an allowlisted environment
+env SECRET_TOKEN=do-not-pass
+env ALLOWED_VAR=passed
+env TESTCMD_EXIT=3
+exits 3 hilo greet one --two
+stdout '^args: one --two$'
+stdout '^env: ALLOWED_VAR=passed$'
+stdout '^env: HILO_PROTOCOL=1$'
+stdout '^env: HILO_CONFIG=.*acme/hilo.yaml$'
+stdout '^env: HILO_BIN=.*hilo$'
+! stdout 'SECRET_TOKEN'
+env TESTCMD_EXIT=0
+exec hilo --log-level debug greet
+stdout 'env: HILO_LOG_LEVEL=debug'
+
+# a failing post-render hook fails the render
+env HOOK_FAIL=post-render
+exits 1 hilo render -a web -t stg-blue
+stderr 'post-render hook test-hook'
+stderr 'failing post-render as asked'
+env HOOK_FAIL=
+
+# declared plugins must be installed; install verifies sha256 before extracting
+mkdir pkg/bin
+cp plugins/greet/hilo-plugin.yaml pkg/hilo-plugin.yaml
+cp plugins/greet/bin/testcmd pkg/bin/testcmd
+chmod 755 pkg/bin/testcmd
+mktgz $WORK/greet.tar.gz pkg
+sha256 SUM $WORK/greet.tar.gz
+envsubst ../withsource.yaml hilo.yaml
+exits 2 hilo render -a web -t stg-blue
+stderr 'plugin is not installed; run `hilo plugin install`'
+exec hilo plugin install
+stderr 'installed plugin=greet'
+exists $WORK/home/.local/share/hilo/plugins/greet/$SUM/bin/testcmd
+exec hilo plugin install
+stderr 'already installed'
+exec hilo greet hi
+stdout '^args: hi$'
+
+envsubst ../badsum.yaml hilo.yaml
+exits 1 hilo plugin install
+stderr 'sha256 mismatch'
+
+# a command plugin cannot shadow a built-in command
+mkdir plugins/render/bin
+cp ../render-plugin.yaml plugins/render/hilo-plugin.yaml
+cp plugins/greet/bin/testcmd plugins/render/bin/testcmd
+chmod 755 plugins/render/bin/testcmd
+cp ../shadow.yaml hilo.yaml
+exits 2 hilo render -a web
+stderr 'command plugin render would shadow the built-in command'
+
+# manifests are validated
+cp ../bad-manifest.yaml plugins/render/hilo-plugin.yaml
+exits 2 hilo render -a web
+stderr 'kind must be command, secrets or hook'
+
+-- withsource.yaml --
+apiVersion: hilo/v1
+paths: {data: data, charts: charts, templates: templates}
+hierarchy: ["app/%{app}", "_default"]
+render: {valuesKey: config}
+plugins:
+  - name: greet
+    source: file://$WORK/greet.tar.gz
+    sha256: $SUM
+-- badsum.yaml --
+apiVersion: hilo/v1
+paths: {data: data}
+hierarchy: [_default]
+plugins:
+  - name: greet
+    source: file://$WORK/greet.tar.gz
+    sha256: 0000000000000000000000000000000000000000000000000000000000000000
+-- shadow.yaml --
+apiVersion: hilo/v1
+paths: {data: data}
+hierarchy: [_default]
+plugins:
+  - name: render
+    path: plugins/render
+-- render-plugin.yaml --
+apiVersion: hilo/v1
+name: render
+version: 1.0.0
+kind: command
+protocol: 1
+exec: bin/testcmd
+-- bad-manifest.yaml --
+apiVersion: hilo/v1
+name: render
+version: 1.0.0
+kind: widget
+protocol: 1
+exec: bin/testcmd
