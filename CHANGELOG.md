@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0] - 2027-01-01
+
 ### Added
 
 - Hierarchical lookup compatible with Hiera 3 and hiera-eyaml: deep merge, interpolation, aliases and inline `ENC[...]` secrets.
@@ -16,3 +18,6 @@ All notable changes to this project are documented here. The format follows
 - `lint`, `env`, `assets inject`, `lookup`, `render`, `package` and `schema`.
 - Day-2 operations: restart, health, rollback-stuck, drain, scale, delete, restore, maintenance and apply-configmap.
 - Plugins over a versioned JSON Lines protocol: commands, secret schemes and hooks, pinned by sha256.
+
+[Unreleased]: https://github.com/ympons/hilo/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/ympons/hilo/releases/tag/v0.1.0

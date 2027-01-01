@@ -12,8 +12,8 @@ This guide takes about 15 minutes. You will:
 
 Pick one:
 
-- **Release binary.** Download the archive for your platform (`linux_amd64`, `linux_arm64` or `darwin_arm64`) from the [releases page](https://github.com/ympons/hilo/releases), extract it, and put `hilo` on your `PATH`.
-- **Container image.** `ghcr.io/ympons/hilo:<version>`, for `linux/amd64` and `linux/arm64`.
+- **Release binary.** Download the archive for your platform from the [releases page](https://github.com/ympons/hilo/releases), such as `hilo_0.1.0_linux_amd64.tar.gz` (also `linux_arm64` and `darwin_arm64`), extract it, and put `hilo` on your `PATH`.
+- **Container image.** `ghcr.io/ympons/hilo:0.1.0`, or `latest`, for `linux/amd64` and `linux/arm64`. Its entrypoint is `hilo`; mount your project to run a command on it: `docker run --rm -v "$PWD:/work" -w /work ghcr.io/ympons/hilo:0.1.0 lint`.
 - **Go.** With Go 1.27.5 or later: `go install github.com/ympons/hilo/cmd/hilo@latest`.
 
 Check the install:
@@ -29,7 +29,7 @@ plugin protocol: 1
 platform:        darwin/arm64
 ```
 
-Each release publishes a `checksums.txt` signed with [cosign](https://github.com/sigstore/cosign). To verify an archive before you use it:
+The release workflow signs each release's `checksums.txt` and image with [cosign](https://github.com/sigstore/cosign). To verify an archive before you use it:
 
 ```sh
 cosign verify-blob checksums.txt \
@@ -37,6 +37,14 @@ cosign verify-blob checksums.txt \
   --certificate-identity-regexp '^https://github.com/ympons/hilo/' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 sha256sum --ignore-missing -c checksums.txt
+```
+
+To verify the image:
+
+```sh
+cosign verify ghcr.io/ympons/hilo:0.1.0 \
+  --certificate-identity-regexp '^https://github.com/ympons/hilo/' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
 
 For shell completion, add `source <(hilo completion zsh)` (or `bash`, `fish`) to your shell profile.
