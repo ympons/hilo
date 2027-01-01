@@ -745,6 +745,7 @@ flowchart LR
   bins --> sums["checksums.txt"] --> sig["cosign bundle<br/>checksums.txt.sigstore.json"]
   img --> isig["cosign image signature"]
   bins --> prov["Build provenance<br/>attestation"]
+  img --> prov
 ```
 
 - Binaries are static (`CGO_ENABLED=0`).

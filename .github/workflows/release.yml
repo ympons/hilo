@@ -44,3 +44,13 @@ jobs:
           subject-path: |
             dist/*.tar.gz
             dist/checksums.txt
+      - id: image
+        run: |
+          image=$(jq -ec '[.[] | select(.type == "Docker Image") | {name: (.name | sub(":[^:/]+$"; "")), digest: .extra.Digest}] | unique | if length == 1 and (.[0].digest | startswith("sha256:")) then .[0] else error("want one pushed image, got \(.)") end' dist/artifacts.json)
+          echo "name=$(jq -r .name <<<"$image")" >> "$GITHUB_OUTPUT"
+          echo "digest=$(jq -r .digest <<<"$image")" >> "$GITHUB_OUTPUT"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.image.outputs.name }}
+          subject-digest: ${{ steps.image.outputs.digest }}
+          push-to-registry: true

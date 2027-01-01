@@ -13,7 +13,13 @@ This guide takes about 15 minutes. You will:
 Pick one:
 
 - **Release binary.** Download the archive for your platform from the [releases page](https://github.com/ympons/hilo/releases), such as `hilo_0.1.0_linux_amd64.tar.gz` (also `linux_arm64` and `darwin_arm64`), extract it, and put `hilo` on your `PATH`.
-- **Container image.** `ghcr.io/ympons/hilo:0.1.0`, or `latest`, for `linux/amd64` and `linux/arm64`. Its entrypoint is `hilo`; mount your project to run a command on it: `docker run --rm -v "$PWD:/work" -w /work ghcr.io/ympons/hilo:0.1.0 lint`.
+- **Container image.** `ghcr.io/ympons/hilo:0.1.0`, or `latest`, for `linux/amd64` and `linux/arm64`. It holds only the `hilo` binary, with no shell, so it can't serve as a CI job image. To add hilo to your own image, such as a CI image, copy the binary, pinned by digest; Docker picks the platform that matches the build:
+
+  ```dockerfile
+  COPY --from=ghcr.io/ympons/hilo:0.1.0@sha256:<digest> /usr/local/bin/hilo /usr/local/bin/hilo
+  ```
+
+  `docker buildx imagetools inspect ghcr.io/ympons/hilo:0.1.0` prints the digest. For a one-off command, mount your project: `docker run --rm -v "$PWD:/work" -w /work ghcr.io/ympons/hilo:0.1.0 lint`.
 - **Go.** With Go 1.27.5 or later: `go install github.com/ympons/hilo/cmd/hilo@latest`.
 
 Check the install:
@@ -34,7 +40,7 @@ The release workflow signs each release's `checksums.txt` and image with [cosign
 ```sh
 cosign verify-blob checksums.txt \
   --bundle checksums.txt.sigstore.json \
-  --certificate-identity-regexp '^https://github.com/ympons/hilo/' \
+  --certificate-identity-regexp '^https://github.com/ympons/hilo/\.github/workflows/release\.yml@refs/tags/v' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 sha256sum --ignore-missing -c checksums.txt
 ```
@@ -43,8 +49,15 @@ To verify the image:
 
 ```sh
 cosign verify ghcr.io/ympons/hilo:0.1.0 \
-  --certificate-identity-regexp '^https://github.com/ympons/hilo/' \
+  --certificate-identity-regexp '^https://github.com/ympons/hilo/\.github/workflows/release\.yml@refs/tags/v' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+Each archive and image also has a build provenance attestation, which the [GitHub CLI](https://cli.github.com) checks:
+
+```sh
+gh attestation verify hilo_0.1.0_linux_amd64.tar.gz -R ympons/hilo
+gh attestation verify oci://ghcr.io/ympons/hilo:0.1.0 -R ympons/hilo
 ```
 
 For shell completion, add `source <(hilo completion zsh)` (or `bash`, `fish`) to your shell profile.
