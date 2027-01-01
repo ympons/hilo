@@ -61,10 +61,6 @@ dockers_v2:
       org.opencontainers.image.description: "A CLI that builds Helm releases from hierarchical, per-environment config and deploys them to Kubernetes."
       org.opencontainers.image.licenses: Apache-2.0
 
-docker_signs:
-  - artifacts: manifests
-    args: [sign, --yes, "${artifact}@${digest}"]
-
 changelog:
   use: github
   sort: asc

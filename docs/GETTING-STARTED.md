@@ -35,7 +35,7 @@ plugin protocol: 1
 platform:        darwin/arm64
 ```
 
-The release workflow signs each release's `checksums.txt` and image with [cosign](https://github.com/sigstore/cosign). To verify an archive before you use it:
+The release workflow signs each release's `checksums.txt` with [cosign](https://github.com/sigstore/cosign). To verify an archive before you use it:
 
 ```sh
 cosign verify-blob checksums.txt \
@@ -45,19 +45,23 @@ cosign verify-blob checksums.txt \
 sha256sum --ignore-missing -c checksums.txt
 ```
 
-To verify the image:
+Each archive and the image also have a build provenance attestation, which GitHub stores; for the image it is the only signature. The [GitHub CLI](https://cli.github.com) checks it:
 
 ```sh
-cosign verify ghcr.io/ympons/hilo:0.1.0 \
-  --certificate-identity-regexp '^https://github.com/ympons/hilo/\.github/workflows/release\.yml@refs/tags/v' \
-  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+id='^https://github.com/ympons/hilo/\.github/workflows/release\.yml@refs/tags/v'
+gh attestation verify hilo_0.1.0_linux_amd64.tar.gz -R ympons/hilo --cert-identity-regex "$id"
+gh attestation verify oci://ghcr.io/ympons/hilo:0.1.0 -R ympons/hilo --cert-identity-regex "$id"
 ```
 
-Each archive and image also has a build provenance attestation, which the [GitHub CLI](https://cli.github.com) checks:
+Without the GitHub CLI, fetch the image's attestation and check it with cosign:
 
 ```sh
-gh attestation verify hilo_0.1.0_linux_amd64.tar.gz -R ympons/hilo
-gh attestation verify oci://ghcr.io/ympons/hilo:0.1.0 -R ympons/hilo
+digest=$(docker buildx imagetools inspect ghcr.io/ympons/hilo:0.1.0 --format '{{.Manifest.Digest}}')
+curl -fsSL "https://api.github.com/repos/ympons/hilo/attestations/$digest" | jq '.attestations[0].bundle' > hilo.sigstore.json
+cosign verify-blob-attestation --bundle hilo.sigstore.json --type slsaprovenance1 \
+  --digest "${digest#sha256:}" --digestAlg sha256 \
+  --certificate-identity-regexp '^https://github.com/ympons/hilo/\.github/workflows/release\.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
 
 For shell completion, add `source <(hilo completion zsh)` (or `bash`, `fish`) to your shell profile.
