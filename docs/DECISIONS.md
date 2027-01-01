@@ -30,6 +30,7 @@ Each record gives the decision, the reasons for it, and what follows from it. Al
   - `--atomic` is now `rollbackOnFailure`.
 - hilo keeps the Helm 3 rendering behaviors that chart sources depend on: how user values merge, trailing whitespace trimmed from each manifest, and nested `.Chart` fields as plain dictionaries. Other sources that render differently under Helm 4 must be fixed in the sources. While Helm 3 tooling still renders the same repo, the fix must work under both versions.
 - The SDK names its field manager after the running binary. hilo sets it to `helm` (see D19).
+- `k8s.io/api`, `apimachinery`, `cli-runtime` and `client-go` stay on the Kubernetes minor version that the Helm release uses, because the Helm SDK doesn't compile against a newer one. Dependabot ignores their minor updates; a Helm update that needs a newer minor raises them with it.
 
 ## D3. Not a Helm plugin
 
