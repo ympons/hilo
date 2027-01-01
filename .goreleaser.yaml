@@ -57,6 +57,9 @@ dockers_v2:
       org.opencontainers.image.version: "{{ .Version }}"
       org.opencontainers.image.revision: "{{ .FullCommit }}"
       org.opencontainers.image.licenses: Apache-2.0
+    annotations:
+      org.opencontainers.image.description: "A CLI that builds Helm releases from hierarchical, per-environment config and deploys them to Kubernetes."
+      org.opencontainers.image.licenses: Apache-2.0
 
 docker_signs:
   - artifacts: manifests
@@ -69,5 +72,5 @@ changelog:
     exclude: ["^docs:", "^test:", "^chore:"]
 
 release:
-  draft: true
+  draft: false
   prerelease: auto

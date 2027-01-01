@@ -84,10 +84,11 @@ jobs:
         env:
           GITHUB_REPOSITORY_OWNER: ${{ github.repository_owner }}
       - run: |
+          version=$(jq -er .version dist/metadata.json)
           for arch in amd64 arm64; do
-            out=$(docker run --rm --platform "linux/$arch" "ghcr.io/$GITHUB_REPOSITORY_OWNER/hilo:latest-$arch" version)
+            out=$(docker run --rm --platform "linux/$arch" "ghcr.io/$GITHUB_REPOSITORY_OWNER/hilo:$version-$arch" version)
             echo "$out"
-            grep -q '^hilo v' <<<"$out"
+            grep -qx "hilo v$version" <<<"$out"
             grep -qx "platform: *linux/$arch" <<<"$out"
           done
 
