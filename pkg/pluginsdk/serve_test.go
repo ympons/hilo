@@ -195,8 +195,10 @@ func TestServeConcurrent(t *testing.T) {
 		Request{ID: "a", Op: OpDecrypt, Scheme: "A", Ciphertext: b64("first")},
 		Request{ID: "b", Op: OpDecrypt, Scheme: "A", Ciphertext: b64("second")},
 	)
-	_, _, all := serve(t, in, h)
-	if len(all) != 2 || all[0].ID != "b" || all[1].ID != "a" || all[1].Error != nil {
+	_, res, all := serve(t, in, h)
+	a, b := res["a"], res["b"]
+	if len(all) != 2 || a.Error != nil || a.Plaintext == nil || *a.Plaintext != "first" ||
+		b.Error != nil || b.Plaintext == nil || *b.Plaintext != "second" {
 		t.Fatalf("responses = %+v", all)
 	}
 }
