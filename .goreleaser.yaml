@@ -20,7 +20,7 @@ builds:
     mod_timestamp: "{{ .CommitTimestamp }}"
     ldflags:
       - -s -w
-      - -X github.com/ympons/hilo/internal/version.Version={{ .Version }}
+      - -X github.com/ympons/hilo/internal/version.Version=v{{ .Version }}
       - -X github.com/ympons/hilo/internal/version.Commit={{ .FullCommit }}
       - -X github.com/ympons/hilo/internal/version.Date={{ .CommitDate }}
 
@@ -60,7 +60,7 @@ dockers_v2:
 
 docker_signs:
   - artifacts: manifests
-    args: [sign, --yes, "${artifact}"]
+    args: [sign, --yes, "${artifact}@${digest}"]
 
 changelog:
   use: github
