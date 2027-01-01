@@ -748,5 +748,6 @@ flowchart LR
 ```
 
 - Binaries are static (`CGO_ENABLED=0`).
+- A release's notes are its version's section in `CHANGELOG.md`. A tag without a section, such as a release candidate, lists the commits since the previous tag.
 - Signatures are keyless: they name the workflow that built the release (see [Getting started](GETTING-STARTED.md#1-install) to verify one).
 - `hilo version` prints the version, commit, build date, Go version, Helm SDK version and plugin protocol version.
