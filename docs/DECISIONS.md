@@ -263,6 +263,7 @@ Alternatives considered and rejected:
 **Decision.**
 - Tagged releases are built in CI with goreleaser: static binaries and a container image.
 - Checksums are signed keylessly with cosign.
+- The image is verified by its build provenance in GitHub's attestation store. Nothing is written into the registry next to it: ghcr.io has no referrers API, so a registry signature would be a `sha256-…` tag, and ghcr.io shows the most recently created tag as the package's latest version.
 - Each release ships an SBOM and build provenance.
 - Dependencies are pinned, and CI runs vulnerability scanning and static analysis.
 

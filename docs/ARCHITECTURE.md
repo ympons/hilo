@@ -743,7 +743,6 @@ flowchart LR
   gr --> img["Image: ghcr.io,<br/>linux/amd64 + arm64"]
   gr --> sbom["SBOM per archive"]
   bins --> sums["checksums.txt"] --> sig["cosign bundle<br/>checksums.txt.sigstore.json"]
-  img --> isig["cosign image signature"]
   bins --> prov["Build provenance<br/>attestation"]
   img --> prov
 ```
